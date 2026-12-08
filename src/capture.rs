@@ -1,0 +1,239 @@
+//! Capture + decode pipeline.
+//!
+//! Three stages, three threads: the V4L2 capture thread (MMAP streaming,
+//! minimal buffer depth), the decode thread, and the GUI (elsewhere). Stages
+//! hand off through single-slot `LatestSlot`s so only the newest frame ever
+//! survives — old frames are dropped, never queued. The UI polls the decoded
+//! slot without blocking.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use v4l::buffer::Type;
+use v4l::io::traits::CaptureStream;
+use v4l::video::Capture;
+use v4l::{Device, Format, FourCC};
+
+use crate::decode;
+use crate::frame::{DecodedFrame, LatestSlot, RawFrame};
+
+/// Minimal MMAP buffer depth. Low depth = low latency; 4 is the smallest count
+/// that is reliable across UVC drivers (some stall at 2).
+const BUFFER_COUNT: u32 = 4;
+
+#[derive(Clone)]
+pub struct StreamConfig {
+    pub path: PathBuf,
+    pub fourcc: [u8; 4],
+    pub width: u32,
+    pub height: u32,
+    /// Frame interval (numerator, denominator) seconds-per-frame.
+    pub interval: (u32, u32),
+}
+
+#[derive(Clone, Default)]
+pub struct ActualFormat {
+    pub fourcc: [u8; 4],
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+}
+
+#[derive(Default)]
+pub struct Status {
+    pub actual: Option<ActualFormat>,
+    pub error: Option<String>,
+    /// Frames per second actually dequeued from the device (EWMA).
+    pub capture_fps: f32,
+    pub captured_frames: u64,
+    pub decoded_frames: u64,
+}
+
+pub struct Pipeline {
+    stop: Arc<AtomicBool>,
+    capture_thread: Option<JoinHandle<()>>,
+    decode_thread: Option<JoinHandle<()>>,
+    raw_slot: Arc<LatestSlot<RawFrame>>,
+    pub decoded_slot: Arc<LatestSlot<DecodedFrame>>,
+    pub status: Arc<Mutex<Status>>,
+}
+
+impl Pipeline {
+    pub fn start(cfg: StreamConfig) -> Pipeline {
+        let stop = Arc::new(AtomicBool::new(false));
+        let raw_slot = LatestSlot::<RawFrame>::new();
+        let decoded_slot = LatestSlot::<DecodedFrame>::new();
+        let status = Arc::new(Mutex::new(Status::default()));
+
+        let capture_thread = {
+            let (stop, raw_slot, status) = (stop.clone(), raw_slot.clone(), status.clone());
+            std::thread::Builder::new()
+                .name("capture".into())
+                .spawn(move || capture_loop(cfg, stop, raw_slot, status))
+                .expect("spawn capture thread")
+        };
+
+        let decode_thread = {
+            let (stop, raw_slot, decoded_slot, status) = (
+                stop.clone(),
+                raw_slot.clone(),
+                decoded_slot.clone(),
+                status.clone(),
+            );
+            std::thread::Builder::new()
+                .name("decode".into())
+                .spawn(move || decode_loop(stop, raw_slot, decoded_slot, status))
+                .expect("spawn decode thread")
+        };
+
+        Pipeline {
+            stop,
+            capture_thread: Some(capture_thread),
+            decode_thread: Some(decode_thread),
+            raw_slot,
+            decoded_slot,
+            status,
+        }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // Signal stop, wake any blocked slot waiter, join both threads cleanly.
+        self.stop.store(true, Ordering::SeqCst);
+        self.raw_slot.close();
+        self.decoded_slot.close();
+        if let Some(t) = self.capture_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.decode_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn capture_loop(
+    cfg: StreamConfig,
+    stop: Arc<AtomicBool>,
+    raw_slot: Arc<LatestSlot<RawFrame>>,
+    status: Arc<Mutex<Status>>,
+) {
+    let dev = match Device::with_path(&cfg.path) {
+        Ok(d) => d,
+        Err(e) => return fail(&status, format!("open {}: {e}", cfg.path.display())),
+    };
+
+    // Negotiate format, then read back what the driver actually accepted.
+    let want = Format::new(cfg.width, cfg.height, FourCC::new(&cfg.fourcc));
+    let actual_fmt = match Capture::set_format(&dev, &want) {
+        Ok(f) => f,
+        Err(e) => return fail(&status, format!("set_format: {e}")),
+    };
+
+    // Request the frame interval (FPS); ignore if the driver rejects it.
+    let mut fps = 0.0;
+    if cfg.interval.0 > 0 {
+        let params = v4l::video::capture::Parameters::new(v4l::Fraction::new(
+            cfg.interval.0,
+            cfg.interval.1,
+        ));
+        if let Ok(applied) = Capture::set_params(&dev, &params) {
+            let iv = applied.interval;
+            if iv.numerator > 0 {
+                fps = iv.denominator as f32 / iv.numerator as f32;
+            }
+        }
+    }
+
+    {
+        let mut s = status.lock().unwrap();
+        s.actual = Some(ActualFormat {
+            fourcc: actual_fmt.fourcc.repr,
+            width: actual_fmt.width,
+            height: actual_fmt.height,
+            fps,
+        });
+    }
+
+    let mut stream =
+        match v4l::io::mmap::Stream::with_buffers(&dev, Type::VideoCapture, BUFFER_COUNT) {
+            Ok(s) => s,
+            Err(e) => return fail(&status, format!("mmap stream: {e}")),
+        };
+    // Bounded wait so the stop flag is observed promptly on shutdown.
+    // Note: do NOT call stream.start() here — CaptureStream::next() enqueues
+    // all buffers and issues STREAMON on its first call. Starting manually
+    // beforehand does STREAMON with no queued buffers -> EINVAL.
+    stream.set_timeout(Duration::from_millis(300));
+
+    let fourcc = actual_fmt.fourcc.repr;
+    let width = actual_fmt.width;
+    let height = actual_fmt.height;
+    let mut last = Instant::now();
+
+    while !stop.load(Ordering::SeqCst) {
+        match CaptureStream::next(&mut stream) {
+            Ok((data, meta)) => {
+                let now = Instant::now();
+                let used = (meta.bytesused as usize).min(data.len());
+                let frame = RawFrame {
+                    data: data[..used].to_vec(),
+                    fourcc,
+                    width,
+                    height,
+                    captured: now,
+                };
+                raw_slot.put(frame); // latest-frame-wins
+
+                let dt = now.duration_since(last).as_secs_f32();
+                last = now;
+                let mut s = status.lock().unwrap();
+                s.captured_frames += 1;
+                if dt > 0.0 {
+                    let inst = 1.0 / dt;
+                    s.capture_fps = if s.capture_fps == 0.0 {
+                        inst
+                    } else {
+                        s.capture_fps * 0.9 + inst * 0.1
+                    };
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(e) => {
+                fail(&status, format!("capture: {e}"));
+                break;
+            }
+        }
+    }
+    // Stream's Drop stops streaming and unmaps buffers.
+}
+
+fn decode_loop(
+    stop: Arc<AtomicBool>,
+    raw_slot: Arc<LatestSlot<RawFrame>>,
+    decoded_slot: Arc<LatestSlot<DecodedFrame>>,
+    status: Arc<Mutex<Status>>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        let Some(raw) = raw_slot.take_blocking(Duration::from_millis(200)) else {
+            continue;
+        };
+        match decode::decode(raw) {
+            Ok(frame) => {
+                decoded_slot.put(frame);
+                status.lock().unwrap().decoded_frames += 1;
+            }
+            Err(e) => {
+                status.lock().unwrap().error = Some(e);
+            }
+        }
+    }
+}
+
+fn fail(status: &Arc<Mutex<Status>>, msg: String) {
+    log::error!("{msg}");
+    status.lock().unwrap().error = Some(msg);
+}

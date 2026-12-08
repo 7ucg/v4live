@@ -1,0 +1,24 @@
+[package]
+name = "v4live"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-latency live viewer for USB UVC/V4L2 video capture cards"
+license = "MIT"
+
+[dependencies]
+# Pure-ioctl V4L2 (no libv4l C dependency needed)
+v4l = "0.14"
+# GUI with GPU texture upload (wgpu backend). default-features off to drop glow;
+# winit needs wayland+x11 explicitly once defaults are gone.
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
+egui = "0.38"
+# Fast pure-Rust MJPEG decoder (stable line; 0.5 is still pre-release)
+zune-jpeg = "0.4"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
