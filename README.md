@@ -37,7 +37,10 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 - **Display controls**: fit modes (Fit / Fill / Stretch / 1:1), horizontal and
   vertical **flip** (free, via UV — for mirrored sources), and a **clean view**
   (H) that hides every panel for pure fullscreen video, with an on-video
-  REC / FROZEN overlay.
+  REC / FROZEN overlay and an optional **on-video stats OSD** (O — resolution,
+  capture/display fps, latency) that stays visible in fullscreen. Freeze also
+  **idles the decode pool** so a paused preview stops burning CPU, and the
+  window title tracks the live format and REC/pause state.
 - **Screenshot + recording**: 📸 saves the current frame as a PNG; ⏺ records
   the live MJPEG stream straight to an AVI (Motion-JPEG, a lossless *copy* — no
   re-encode, no ffmpeg) **with the card's audio muxed in** as a 16-bit PCM
@@ -46,7 +49,8 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
   (no clicks). By default the recorded frame rate is capped to ~60 fps so the
   file stays playable (a 240 fps MJPEG chokes most players) — toggle it off for
   every frame. Both land in a configurable folder (default `~/Videos/v4live`).
-  Shortcuts: Space start/stop, S screenshot, R record.
+  Shortcuts: Space start/stop, S screenshot, R record, P freeze, M mute,
+  H clean view, O stats overlay.
 - **Unicode / fonts**: loads system Noto/DejaVu fallback fonts when present, so
   non-Latin text and a wider symbol range render instead of tofu boxes.
 - **Persisted config**: settings, the selected device/format/resolution/FPS

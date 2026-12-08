@@ -108,6 +108,7 @@ struct Settings {
     flip_h: bool,
     flip_v: bool,
     clean_view: bool,
+    show_osd: bool,
     profile: Profile,
 }
 
@@ -132,6 +133,7 @@ impl Default for Settings {
             flip_h: false,
             flip_v: false,
             clean_view: false,
+            show_osd: false,
             profile: Profile::Balanced,
         }
     }
@@ -348,6 +350,8 @@ pub struct App {
 
     /// Freeze the preview on the last frame (capture keeps running).
     frozen: bool,
+    /// Last window title pushed, to avoid resending an unchanged one.
+    last_title: String,
 
     /// Auto-restart bookkeeping: when we last retried a failed capture and how
     /// many times in a row, to recover from transient USB errors without spin.
@@ -449,6 +453,7 @@ impl App {
             audio_level_disp: 0.0,
             vol_before_mute: 1.0,
             frozen: false,
+            last_title: String::new(),
             last_restart: None,
             restart_count: 0,
             running_path: None,
@@ -660,6 +665,30 @@ impl App {
     /// Transient confirmation shown in the status bar for a few seconds.
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// Reflect live status in the window title (taskbar), only on change.
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let actual = self
+            .pipeline
+            .as_ref()
+            .and_then(|p| p.status.lock().unwrap().actual.clone());
+        let title = match actual {
+            Some(a) => {
+                let mut t = format!("v4live — {}×{} @{:.0}", a.width, a.height, a.fps);
+                if self.rec_stats.is_some() {
+                    t.push_str(" • ⏺REC");
+                } else if self.frozen {
+                    t.push_str(" • ⏸");
+                }
+                t
+            }
+            None => "v4live".to_string(),
+        };
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
     }
 
     /// Save the current frame as a timestamped PNG in the output folder.
@@ -1173,6 +1202,9 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(egui::Key::H)) {
                 self.settings.clean_view = !self.settings.clean_view;
             }
+            if ctx.input(|i| i.key_pressed(egui::Key::O)) {
+                self.settings.show_osd = !self.settings.show_osd;
+            }
             // Esc leaves clean view (common convention, in case H isn't known).
             if self.settings.clean_view && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.settings.clean_view = false;
@@ -1194,6 +1226,11 @@ impl eframe::App for App {
             0.0
         };
         self.audio_level_disp = lv.max(self.audio_level_disp * 0.85);
+        // Freeze idles the decode pool (CPU/power) — capture/recording run on.
+        if let Some(p) = &self.pipeline {
+            p.set_paused(self.frozen);
+        }
+        self.update_window_title(&ctx);
         self.pump_frame(&ctx);
 
         self.settings_window(&ctx);
@@ -1690,6 +1727,7 @@ impl App {
                     ui.checkbox(&mut s.flip_v, "Flip V");
                     ui.checkbox(&mut s.clean_view, "Clean view (H)");
                 });
+                ui.checkbox(&mut s.show_osd, "On-video stats overlay (O)");
                 ui.separator();
                 ui.strong("Panels");
                 ui.checkbox(&mut s.show_info, "Device info panel");
@@ -1742,7 +1780,7 @@ impl App {
                 );
                 ui.weak(
                     "📸 Screenshot = PNG · ⏺ Record = MJPEG→AVI (lossless copy) + PCM audio.\n\
-                     Shortcuts: Space Start/Stop · S Screenshot · R Record · P Freeze · M Mute · H Clean.",
+                     Shortcuts: Space Start/Stop · S Screenshot · R Record · P Freeze · M Mute · H Clean · O OSD.",
                 );
                 ui.separator();
                 ui.strong("About");
@@ -2050,6 +2088,40 @@ impl App {
                 egui::FontId::proportional(14.0),
                 egui::Color32::from_rgb(0x4f, 0xc3, 0xf7),
             );
+        }
+
+        // OSD stats (toggle O): bottom-left, works in clean view / fullscreen.
+        if self.settings.show_osd {
+            let (res, cap) = match &self.pipeline {
+                Some(p) => {
+                    let st = p.status.lock().unwrap();
+                    let cap = st.capture_fps;
+                    let res = st
+                        .actual
+                        .as_ref()
+                        .map(|a| format!("{}×{} @{:.0}", a.width, a.height, a.fps))
+                        .unwrap_or_else(|| "—".into());
+                    (res, cap)
+                }
+                None => ("—".into(), 0.0),
+            };
+            let lines = [
+                res,
+                format!("cap {cap:.0} / disp {:.0} fps", self.display_fps),
+                format!("latency {:.1} ms", self.latency_ms),
+            ];
+            let font = egui::FontId::monospace(13.0);
+            let mut oy = area.bottom() - 12.0 - lines.len() as f32 * 17.0;
+            for ln in lines {
+                painter.text(
+                    egui::pos2(x, oy),
+                    egui::Align2::LEFT_TOP,
+                    &ln,
+                    font.clone(),
+                    egui::Color32::from_rgb(0xb9, 0xf6, 0xca),
+                );
+                oy += 17.0;
+            }
         }
     }
 }

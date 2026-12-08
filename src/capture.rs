@@ -82,6 +82,9 @@ pub struct Pipeline {
     pub decoded_slot: Arc<LatestSlot<DecodedFrame>>,
     pub status: Arc<Mutex<Status>>,
     rec: Arc<Mutex<Option<RecSink>>>,
+    /// When set, decode workers idle (preview frozen) to save CPU. Capture and
+    /// recording are unaffected — they use the raw frames.
+    paused: Arc<AtomicBool>,
 }
 
 impl Pipeline {
@@ -91,6 +94,7 @@ impl Pipeline {
         let decoded_slot = LatestSlot::<DecodedFrame>::new();
         let status = Arc::new(Mutex::new(Status::default()));
         let rec: Arc<Mutex<Option<RecSink>>> = Arc::new(Mutex::new(None));
+        let paused = Arc::new(AtomicBool::new(false));
         // Newest sequence published to the decoded slot, so a slower out-of-order
         // worker result is discarded instead of replacing a fresher frame.
         let published = Arc::new(AtomicU64::new(0));
@@ -112,17 +116,20 @@ impl Pipeline {
             .clamp(1, 4);
         let mut decode_threads = Vec::with_capacity(workers);
         for i in 0..workers {
-            let (stop, raw_slot, decoded_slot, status, published) = (
+            let (stop, raw_slot, decoded_slot, status, published, paused) = (
                 stop.clone(),
                 raw_slot.clone(),
                 decoded_slot.clone(),
                 status.clone(),
                 published.clone(),
+                paused.clone(),
             );
             decode_threads.push(
                 std::thread::Builder::new()
                     .name(format!("decode{i}"))
-                    .spawn(move || decode_worker(stop, raw_slot, decoded_slot, status, published))
+                    .spawn(move || {
+                        decode_worker(stop, raw_slot, decoded_slot, status, published, paused)
+                    })
                     .expect("spawn decode thread"),
             );
         }
@@ -135,7 +142,13 @@ impl Pipeline {
             decoded_slot,
             status,
             rec,
+            paused,
         }
+    }
+
+    /// Pause/resume preview decoding (capture + recording keep running).
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     /// Install the recording tap: the capture thread forwards every `stride`-th
@@ -307,8 +320,14 @@ fn decode_worker(
     decoded_slot: Arc<LatestSlot<DecodedFrame>>,
     status: Arc<Mutex<Status>>,
     published: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::SeqCst) {
+        // Preview frozen: idle without decoding (capture/recording unaffected).
+        if paused.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         let Some(raw) = raw_slot.take_blocking(Duration::from_millis(200)) else {
             continue;
         };
