@@ -10,13 +10,19 @@ use zune_jpeg::JpegDecoder;
 
 pub fn decode(raw: RawFrame) -> Result<DecodedFrame, String> {
     let (w, h) = (raw.width as usize, raw.height as usize);
-    let rgba = match &raw.fourcc {
-        b"YUYV" | b"YUY2" => yuyv_to_rgba(&raw.data, w, h)?,
-        b"NV12" => nv12_to_rgba(&raw.data, w, h)?,
+    // MJPEG carries its own dimensions (and may differ from the requested
+    // size); the raw formats use the negotiated size.
+    let (rgba, ow, oh) = match &raw.fourcc {
+        b"YUYV" | b"YUY2" => (yuyv_to_rgba(&raw.data, w, h)?, w as u32, h as u32),
+        b"NV12" => (nv12_to_rgba(&raw.data, w, h)?, w as u32, h as u32),
         b"MJPG" | b"JPEG" => mjpeg_to_rgba(&raw.data)?,
         // Fallback for packed 24-bit RGB/BGR (e.g. the Guermok's BGR3).
-        b"BGR3" => packed24_to_rgba(&raw.data, w, h, true)?,
-        b"RGB3" => packed24_to_rgba(&raw.data, w, h, false)?,
+        b"BGR3" => (packed24_to_rgba(&raw.data, w, h, true)?, w as u32, h as u32),
+        b"RGB3" => (
+            packed24_to_rgba(&raw.data, w, h, false)?,
+            w as u32,
+            h as u32,
+        ),
         other => {
             return Err(format!(
                 "unsupported pixel format '{}'",
@@ -24,22 +30,10 @@ pub fn decode(raw: RawFrame) -> Result<DecodedFrame, String> {
             ))
         }
     };
-    // MJPEG carries its own dimensions; trust the decoded buffer length.
-    let (ow, oh) = if raw.fourcc == *b"MJPG" || raw.fourcc == *b"JPEG" {
-        let px = rgba.len() / 4;
-        // width unknown from here; recompute height from known width if matching
-        if px == w * h {
-            (w, h)
-        } else {
-            (w, px / w.max(1))
-        }
-    } else {
-        (w, h)
-    };
     Ok(DecodedFrame {
         rgba,
-        width: ow as u32,
-        height: oh as u32,
+        width: ow,
+        height: oh,
         captured: raw.captured,
     })
 }
@@ -125,19 +119,35 @@ fn packed24_to_rgba(data: &[u8], w: usize, h: usize, bgr: bool) -> Result<Vec<u8
     Ok(out)
 }
 
-fn mjpeg_to_rgba(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut dec = JpegDecoder::new(data);
-    let rgb = dec.decode().map_err(|e| format!("MJPEG decode: {e:?}"))?;
-    // zune-jpeg default output is RGB (3 bytes/px); expand to RGBA.
-    let px = rgb.len() / 3;
-    let mut out = vec![0u8; px * 4];
-    for i in 0..px {
-        out[i * 4] = rgb[i * 3];
-        out[i * 4 + 1] = rgb[i * 3 + 1];
-        out[i * 4 + 2] = rgb[i * 3 + 2];
-        out[i * 4 + 3] = 255;
-    }
-    Ok(out)
+fn mjpeg_to_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+
+    // Non-strict: tolerate the slightly off-spec / occasionally truncated
+    // MJPEG frames a USB capture card emits instead of hard-failing. Ask for
+    // RGBA directly so there is no RGB->RGBA expansion pass.
+    let opts = DecoderOptions::new_fast()
+        .set_strict_mode(false)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut dec = JpegDecoder::new_with_options(data, opts);
+    let pixels = dec.decode().map_err(|e| format!("MJPEG decode: {e:?}"))?;
+    let info = dec.info().ok_or("MJPEG: no image info")?;
+    let (w, h) = (info.width as usize, info.height as usize);
+
+    // Normalize to RGBA regardless of what the decoder actually produced.
+    let rgba = match pixels.len() {
+        n if n == w * h * 4 => pixels,
+        n if n == w * h * 3 => {
+            let mut out = vec![0u8; w * h * 4];
+            let (groups, _rem) = pixels.as_chunks::<3>();
+            for (i, px) in groups.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        n => return Err(format!("MJPEG: unexpected {n} bytes for {w}x{h}")),
+    };
+    Ok((rgba, w as u32, h as u32))
 }
 
 #[cfg(test)]

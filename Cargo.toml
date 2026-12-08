@@ -16,6 +16,7 @@ egui = "0.38"
 zune-jpeg = "0.4"
 log = "0.4"
 env_logger = "0.11"
+zune-core = "0.4"
 
 [profile.release]
 opt-level = 3

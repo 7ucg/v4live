@@ -50,6 +50,9 @@ pub struct Status {
     pub capture_fps: f32,
     pub captured_frames: u64,
     pub decoded_frames: u64,
+    /// Frames the decoder could not decode (e.g. a truncated MJPEG from a
+    /// bandwidth-starved USB link). The last good frame stays on screen.
+    pub dropped_frames: u64,
 }
 
 pub struct Pipeline {
@@ -226,8 +229,10 @@ fn decode_loop(
                 decoded_slot.put(frame);
                 status.lock().unwrap().decoded_frames += 1;
             }
-            Err(e) => {
-                status.lock().unwrap().error = Some(e);
+            Err(_) => {
+                // A single bad frame is not fatal: count it and keep the last
+                // good frame on screen rather than flashing an error.
+                status.lock().unwrap().dropped_frames += 1;
             }
         }
     }

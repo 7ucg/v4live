@@ -114,11 +114,37 @@ v4l2-ctl -d /dev/video0 --list-formats-ext
 The formats, resolutions (discrete + stepwise ranges) and frame intervals shown
 in v4live should match this reference output.
 
+## 4K / 120 Hz / HDR / ALLM — what the software can and cannot do
+
+These are **capture-card** properties, not viewer-software properties. v4live
+can only display what the card delivers over V4L2:
+
+- **Resolution / FPS** are capped by the card and its USB link. A USB 2.0 card
+  (480 Mbps — e.g. the "Guermok USB2 Video", `bcdUSB 2.00`) tops out around
+  **1080p60 MJPEG**; 4K and 120 fps simply do not fit the bus and are not
+  offered by the device. "4K60" on the box is the HDMI **input/loop-through**
+  max, not the capture resolution. 4K/120 capture needs a USB 3.x or PCIe
+  HDMI 2.1 card.
+- **HDR**: generic UVC cards capture 8-bit SDR (MJPEG/YUYV, BT.601/709) and do
+  not pass HDR10/BT.2020/PQ metadata to V4L2. There is no HDR signal for any
+  viewer to show. HDR needs a card with HDR passthrough/capture.
+- **ALLM and what the console detects (4K/120/HDR)** are negotiated over HDMI
+  via the **card's EDID** between the console and the card (the sink). The PC
+  is downstream of USB and cannot influence that EDID, so no PC software —
+  v4live included — can make a PS5 believe 4K/120/HDR/ALLM are available.
+  That requires a card whose HDMI-in EDID advertises those modes (or an inline
+  HDMI EDID emulator plus a card that can actually capture the result).
+
 ## Notes & limits
 
-- "4K60" on these cards is the HDMI loop-in/input max; the real capture
-  resolution is lower and is read from the device — v4live shows what the
-  hardware actually offers, nothing hardcoded.
+- Undecodable frames (e.g. a truncated MJPEG from a saturated USB link) are
+  counted as "dropped"; the last good frame stays on screen. MJPEG is decoded
+  in non-strict mode to tolerate slightly off-spec frames.
+- Presents without vsync (`AutoNoVsync`) for lowest latency and to use
+  high-refresh monitors.
+- Decoding assumes packed scanlines (`stride == width*bpp`), the normal UVC
+  case. A device that pads scanlines would need `Format::stride` honored in
+  `decode.rs`.
 - Decoding assumes packed scanlines (`stride == width*bpp`), the normal UVC
   case. A device that pads scanlines would need `Format::stride` honored in
   `decode.rs`.

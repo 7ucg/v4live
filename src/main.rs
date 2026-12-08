@@ -35,12 +35,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Present without vsync for lowest latency and an uncapped present rate
+    // (uses high-refresh monitors instead of locking to 60).
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+
     // Only the wgpu backend is enabled, so Renderer::default() selects it.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0])
             .with_title("v4live — V4L2 live capture"),
+        wgpu_options,
         ..Default::default()
     };
 

@@ -618,7 +618,17 @@ impl App {
                                     s.captured_frames, s.decoded_frames
                                 ));
                                 ui.end_row();
+                                ui.label("Dropped");
+                                ui.label(s.dropped_frames.to_string());
+                                ui.end_row();
                             });
+                        if s.dropped_frames > 0 {
+                            ui.weak(format!(
+                                "{} frame(s) dropped (undecodable — often a truncated \
+                                 MJPEG over a saturated USB link). Last good frame kept.",
+                                s.dropped_frames
+                            ));
+                        }
                     }
                     if let Some(err) = &s.error {
                         ui.separator();
