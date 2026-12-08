@@ -47,15 +47,10 @@ pub fn input_devices() -> Vec<String> {
 /// can spot it by name — an HDMI card's embedded audio shows up as a USB-audio
 /// device. Falls back to None (caller keeps the default) when nothing matches.
 pub fn preferred_input(devices: &[String]) -> Option<usize> {
-    // Common names for these cards' audio input, most specific first. We avoid
-    // matching bare "usb"/"audio" so we don't grab an unrelated USB mic.
-    const HINTS: [&str; 5] = [
-        "guermok",
-        "macrosilicon",
-        "video_1",
-        "usb video",
-        "usb audio",
-    ];
+    // Names for these HDMI cards' audio input, most specific first. We avoid
+    // bare "usb"/"audio"/"usb audio" so we never grab an unrelated USB headset
+    // or mic — the card is matched by its own name or its "USB … Video" label.
+    const HINTS: [&str; 4] = ["guermok", "macrosilicon", "video_1", "usb video"];
     for hint in HINTS {
         if let Some(i) = devices
             .iter()

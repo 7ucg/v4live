@@ -566,13 +566,13 @@ impl App {
             self.last_present = None;
             self.drop_logged = 0;
             self.drop_log_at = Instant::now();
-            // Auto-follow with audio — only on a positive match of the capture
-            // card's own input, never a generic/unknown device (don't open an
-            // unrelated microphone).
+            // Auto-follow with audio: honor an explicit choice; auto-pick the
+            // card's input only when nothing was chosen (resolve_audio), and
+            // start only if there is a selection — never the OS default mic, and
+            // never overwrite the user's choice.
             if self.settings.auto_audio && self.audio.is_none() {
-                if let Some(i) = crate::audio::preferred_input(&self.audio_devices) {
-                    self.sel_audio = Some(i);
-                    self.audio_name = self.audio_devices.get(i).cloned();
+                self.resolve_audio();
+                if self.sel_audio.is_some() {
                     self.toggle_audio();
                 }
             }
