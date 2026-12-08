@@ -10,10 +10,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat};
+
+use crate::recorder::{AudioSpec, RecMsg};
 
 /// Shared playback gain (linear), read by the output callback each buffer and
 /// written live by the UI slider. Survives monitor restarts.
@@ -214,4 +217,59 @@ impl AudioMonitor {
             _out_stream: out_stream,
         })
     }
+}
+
+/// Open an input capture stream that forwards 16-bit PCM to the recorder
+/// channel, and report its format. The returned stream must be kept alive for
+/// the recording; dropping it stops the tap. Runs independently of the live
+/// monitor (a second capture of the same ALSA device may fail if the driver is
+/// exclusive — then the caller records video only).
+pub fn start_record(
+    device_name: Option<&str>,
+    tx: SyncSender<RecMsg>,
+) -> Result<(cpal::Stream, AudioSpec), String> {
+    let host = cpal::default_host();
+    let input = match device_name {
+        Some(name) => host
+            .input_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.name().map(|n| n == name).unwrap_or(false))
+            .ok_or_else(|| format!("input device '{name}' not found"))?,
+        None => host
+            .default_input_device()
+            .ok_or("no default input device")?,
+    };
+    let cfg = input.default_input_config().map_err(|e| e.to_string())?;
+    let spec = AudioSpec {
+        channels: cfg.channels(),
+        sample_rate: cfg.sample_rate().0,
+    };
+    let config = cfg.config();
+
+    macro_rules! build {
+        ($t:ty) => {{
+            input.build_input_stream(
+                &config,
+                move |data: &[$t], _: &_| {
+                    let mut buf = Vec::with_capacity(data.len());
+                    for &s in data {
+                        buf.push(i16::from_sample(s));
+                    }
+                    // Drop on back-pressure (brief audio gap) rather than block.
+                    let _ = tx.try_send(RecMsg::Audio(buf));
+                },
+                err_cb,
+                None,
+            )
+        }};
+    }
+    let stream = match cfg.sample_format() {
+        SampleFormat::F32 => build!(f32),
+        SampleFormat::I16 => build!(i16),
+        SampleFormat::U16 => build!(u16),
+        other => return Err(format!("unsupported input sample format {other:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, spec))
 }

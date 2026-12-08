@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::capture::{Pipeline, StreamConfig};
 use crate::enumerate::{self, DeviceInfo};
 use crate::hotplug::HotplugWatcher;
-use crate::recorder::RecStats;
+use crate::recorder::{RecMsg, RecStats};
 
 /// Hard cap on history length regardless of window, so memory stays bounded
 /// even at high FPS.
@@ -76,6 +76,7 @@ struct Settings {
     auto_on_detect: bool,
     auto_audio: bool,
     log_drops: bool,
+    record_audio: bool,
     profile: Profile,
 }
 
@@ -93,6 +94,7 @@ impl Default for Settings {
             auto_on_detect: false,
             auto_audio: true,
             log_drops: true,
+            record_audio: true,
             profile: Profile::Balanced,
         }
     }
@@ -325,6 +327,9 @@ pub struct App {
     rec_stats: Option<Arc<RecStats>>,
     rec_started: Option<Instant>,
     rec_path: Option<PathBuf>,
+    /// Audio capture stream feeding the recording (kept alive while recording;
+    /// lives on the UI thread since cpal streams aren't Send).
+    rec_audio_stream: Option<cpal::Stream>,
     /// Transient confirmation message (e.g. "saved …") and when it was set.
     toast: Option<(String, Instant)>,
 
@@ -386,6 +391,7 @@ impl App {
             rec_stats: None,
             rec_started: None,
             rec_path: None,
+            rec_audio_stream: None,
             toast: None,
             sel_dev,
             sel_fmt,
@@ -511,6 +517,7 @@ impl App {
 
     fn start(&mut self) {
         // Dropping the old pipeline flushes any active recording to disk.
+        self.rec_audio_stream = None; // stop the audio tap first
         self.pipeline = None; // stop any running pipeline first
         self.rec_stats = None;
         self.rec_started = None;
@@ -567,20 +574,21 @@ impl App {
         if self.rec_stats.is_some() {
             return;
         }
-        let Some(pipe) = &self.pipeline else {
-            return;
-        };
-        let (fourcc, w, h, fps) = {
-            let s = pipe.status.lock().unwrap();
-            match &s.actual {
-                Some(a) => (
+        // Read negotiated params, then drop the pipeline borrow so the audio
+        // setup below can take &mut self.
+        let params = self.pipeline.as_ref().and_then(|p| {
+            let s = p.status.lock().unwrap();
+            s.actual.as_ref().map(|a| {
+                (
                     a.fourcc,
                     a.width,
                     a.height,
                     if a.fps > 0.0 { a.fps } else { s.capture_fps },
-                ),
-                None => return,
-            }
+                )
+            })
+        });
+        let Some((fourcc, w, h, fps)) = params else {
+            return;
         };
         if &fourcc != b"MJPG" {
             self.note_error(
@@ -596,18 +604,50 @@ impl App {
         }
         let path = dir.join(format!("v4live-{}.avi", epoch_ms()));
         let fps = if fps > 0.0 { fps } else { 60.0 };
-        self.rec_stats = Some(pipe.start_recording(path.clone(), w, h, fps));
+
+        // One channel carries video (from the capture thread) and audio (from
+        // the input tap) to the writer thread we spawn here.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RecMsg>(512);
+        let stats = Arc::new(RecStats::default());
+
+        // Optional audio tap. Keep the cpal stream on this (UI) thread. A second
+        // capture of the card's input may fail if the driver is exclusive — then
+        // we record video only and note it.
+        let mut audio_spec = None;
+        if self.settings.record_audio {
+            let name = self.audio_devices.get(self.sel_audio).cloned();
+            match crate::audio::start_record(name.as_deref(), tx.clone()) {
+                Ok((stream, spec)) => {
+                    self.rec_audio_stream = Some(stream);
+                    audio_spec = Some(spec);
+                }
+                Err(e) => self.note_error(format!("recording audio: {e} — recording video only")),
+            }
+        }
+
+        let writer_stats = stats.clone();
+        let wpath = path.clone();
+        std::thread::Builder::new()
+            .name("record".into())
+            .spawn(move || crate::recorder::record(wpath, w, h, fps, audio_spec, rx, writer_stats))
+            .expect("spawn record thread");
+
+        if let Some(pipe) = &self.pipeline {
+            pipe.attach_recorder(tx, stats.clone());
+        }
+        self.rec_stats = Some(stats);
         self.rec_started = Some(Instant::now());
         self.rec_path = Some(path);
     }
 
-    /// Stop recording: flushes the AVI index and closes the file.
+    /// Stop recording: drops both senders so the writer flushes and closes.
     fn stop_recording(&mut self) {
         if self.rec_stats.is_none() {
             return;
         }
+        self.rec_audio_stream = None; // stop + drop the audio sender
         if let Some(pipe) = &self.pipeline {
-            pipe.stop_recording();
+            pipe.detach_recorder(); // drop the video sender
         }
         if let Some(p) = self.rec_path.take() {
             self.set_toast(format!("⏹ Recording saved {}", p.display()));
@@ -891,6 +931,28 @@ impl eframe::App for App {
         if self.settings.fullscreen != self.applied_fullscreen {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.settings.fullscreen));
             self.applied_fullscreen = self.settings.fullscreen;
+        }
+
+        // Keyboard shortcuts (ignored while typing in a text field):
+        // Space = Start/Stop, S = Screenshot, R = Record toggle.
+        if ctx.memory(|m| m.focused().is_none()) {
+            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                if self.pipeline.is_some() {
+                    self.stop();
+                } else {
+                    self.start();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                self.save_screenshot();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                if self.rec_stats.is_some() {
+                    self.stop_recording();
+                } else {
+                    self.start_recording();
+                }
+            }
         }
 
         self.poll_detect();
@@ -1227,8 +1289,13 @@ impl App {
                     let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
                     let blink = (since.elapsed().as_millis() / 500) % 2 == 0;
                     let dot = if blink { "●" } else { "○" };
+                    let mic = if self.rec_audio_stream.is_some() {
+                        " 🎤"
+                    } else {
+                        ""
+                    };
                     let mut txt = format!(
-                        "{dot} REC {:02}:{:02}  {} f  {:.0} MB",
+                        "{dot} REC{mic} {:02}:{:02}  {} f  {:.0} MB",
                         secs / 60,
                         secs % 60,
                         frames,
@@ -1330,10 +1397,22 @@ impl App {
                 ui.separator();
                 ui.strong("Files");
                 ui.label("Save folder (screenshots + recordings):");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.output_dir).desired_width(f32::INFINITY),
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.output_dir).desired_width(240.0));
+                    if ui.button("📂 Open").clicked() {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(&self.output_dir)
+                            .spawn();
+                    }
+                });
+                ui.checkbox(
+                    &mut self.settings.record_audio,
+                    "Record audio into the video (PCM)",
                 );
-                ui.weak("📸 Screenshot = PNG · ⏺ Record = MJPEG→AVI (lossless copy).");
+                ui.weak(
+                    "📸 Screenshot = PNG · ⏺ Record = MJPEG→AVI (lossless copy) + PCM audio.\n\
+                     Shortcuts: Space Start/Stop · S Screenshot · R Record.",
+                );
                 ui.separator();
                 ui.strong("About");
                 ui.label(format!(

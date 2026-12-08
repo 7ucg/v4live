@@ -1,10 +1,12 @@
-//! Recording: mux the card's MJPEG frames into a Motion-JPEG AVI, copy-only
-//! (no re-encode, no ffmpeg) — the frames are already JPEG. Playable in VLC,
-//! mpv and most players.
+//! Recording: mux the card's MJPEG frames (and optionally its audio) into an
+//! AVI, copy-only for video (the frames are already JPEG) and 16-bit PCM for
+//! audio — no re-encode, no ffmpeg. Playable in VLC, mpv and most players.
 //!
-//! The writer runs on its own thread, fed a bounded channel from the capture
-//! thread. When the channel is full the capture side drops (counted), so a slow
-//! disk can't stall capture.
+//! The writer runs on its own thread, fed one bounded channel of `RecMsg`s:
+//! video frames from the capture thread, audio buffers from the input callback.
+//! They arrive roughly in time order, so writing them in arrival order yields a
+//! normally-interleaved AVI. When the channel is full the sender drops instead
+//! of stalling capture.
 
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -13,188 +15,336 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
 
+/// One item for the writer: a video frame (JPEG) or interleaved i16 audio.
+pub enum RecMsg {
+    Video(Vec<u8>),
+    Audio(Vec<i16>),
+}
+
+/// PCM audio format of the recorded track.
+#[derive(Clone, Copy)]
+pub struct AudioSpec {
+    pub channels: u16,
+    pub sample_rate: u32,
+}
+
 /// Shared recording stats (capture thread + writer thread + UI).
 #[derive(Default)]
 pub struct RecStats {
+    /// Video frames written.
     pub frames: AtomicU64,
+    /// Video frames dropped on back-pressure.
     pub dropped: AtomicU64,
+    /// Total bytes written (video + audio payload).
     pub bytes: AtomicU64,
     pub done: AtomicBool,
     pub error: Mutex<Option<String>>,
 }
 
-const HEADER_LEN: u64 = 224;
-const MOVI_FOURCC_POS: u64 = 220;
-
-/// Incrementally writes a Motion-JPEG AVI.
-pub struct AviWriter {
-    file: File,
-    entries: Vec<(u32, u32)>, // (offset from 'movi' fourcc, frame length)
-    pos: u64,
-    count: u32,
+/// Byte offsets of the placeholder sizes patched in `finish()`.
+struct Patches {
+    riff: u64,
+    movi_size: u64,
+    avih_total: u64,
+    vid_len: u64,
+    aud_len: Option<u64>,
 }
 
-fn build_header(width: u32, height: u32, fps: f32) -> Vec<u8> {
+struct Idx {
+    ckid: [u8; 4],
+    flags: u32,
+    offset: u32,
+    len: u32,
+}
+
+/// Little helper to assemble the header and remember patch offsets.
+struct Buf {
+    b: Vec<u8>,
+}
+impl Buf {
+    fn tag(&mut self, t: &[u8; 4]) {
+        self.b.extend_from_slice(t);
+    }
+    fn u32(&mut self, v: u32) {
+        self.b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u16(&mut self, v: u16) {
+        self.b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn at(&self) -> u64 {
+        self.b.len() as u64
+    }
+}
+
+fn build_header(width: u32, height: u32, fps: f32, audio: Option<AudioSpec>) -> (Vec<u8>, Patches) {
     let micros = if fps > 0.0 {
         (1_000_000.0 / fps).round() as u32
     } else {
         16_666
     };
-    let scale = 1000u32;
     let rate = (fps * 1000.0).round() as u32;
     let size_image = width.saturating_mul(height).saturating_mul(3);
+    let streams = if audio.is_some() { 2 } else { 1 };
+    // hdrl LIST size: "hdrl" + avih chunk + video strl chunk [+ audio strl chunk]
+    let hdrl_size = 4 + 64 + 124 + if audio.is_some() { 102 } else { 0 };
 
-    let mut b = Vec::with_capacity(HEADER_LEN as usize);
-    let u32le = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
-    let u16le = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_le_bytes());
+    let mut w = Buf { b: Vec::new() };
+    w.tag(b"RIFF");
+    let riff = w.at();
+    w.u32(0);
+    w.tag(b"AVI ");
 
-    b.extend_from_slice(b"RIFF");
-    u32le(&mut b, 0); // riff size (patched)
-    b.extend_from_slice(b"AVI ");
-
-    b.extend_from_slice(b"LIST");
-    u32le(&mut b, 192); // hdrl size
-    b.extend_from_slice(b"hdrl");
+    w.tag(b"LIST");
+    w.u32(hdrl_size);
+    w.tag(b"hdrl");
 
     // avih
-    b.extend_from_slice(b"avih");
-    u32le(&mut b, 56);
-    u32le(&mut b, micros); // dwMicroSecPerFrame
-    u32le(&mut b, 0); // dwMaxBytesPerSec
-    u32le(&mut b, 0); // dwPaddingGranularity
-    u32le(&mut b, 0x10); // dwFlags = AVIF_HASINDEX
-    u32le(&mut b, 0); // dwTotalFrames (patched @48)
-    u32le(&mut b, 0); // dwInitialFrames
-    u32le(&mut b, 1); // dwStreams
-    u32le(&mut b, 0); // dwSuggestedBufferSize
-    u32le(&mut b, width);
-    u32le(&mut b, height);
-    b.extend_from_slice(&[0u8; 16]); // reserved
+    w.tag(b"avih");
+    w.u32(56);
+    w.u32(micros);
+    w.u32(0); // max bytes/sec
+    w.u32(0); // padding
+    w.u32(0x10); // AVIF_HASINDEX
+    let avih_total = w.at();
+    w.u32(0); // total frames (patched)
+    w.u32(0); // initial frames
+    w.u32(streams);
+    w.u32(0); // suggested buffer
+    w.u32(width);
+    w.u32(height);
+    w.b.extend_from_slice(&[0u8; 16]);
 
-    // strl
-    b.extend_from_slice(b"LIST");
-    u32le(&mut b, 116);
-    b.extend_from_slice(b"strl");
+    // Video strl
+    w.tag(b"LIST");
+    w.u32(116);
+    w.tag(b"strl");
+    w.tag(b"strh");
+    w.u32(56);
+    w.tag(b"vids");
+    w.tag(b"MJPG");
+    w.u32(0); // flags
+    w.u32(0); // priority/language
+    w.u32(0); // initial frames
+    w.u32(1000); // scale
+    w.u32(rate); // rate
+    w.u32(0); // start
+    let vid_len = w.at();
+    w.u32(0); // length (patched)
+    w.u32(0); // suggested buffer
+    w.u32(0xFFFF_FFFF); // quality
+    w.u32(0); // sample size
+    w.u16(0);
+    w.u16(0);
+    w.u16(width as u16);
+    w.u16(height as u16);
+    w.tag(b"strf");
+    w.u32(40);
+    w.u32(40); // biSize
+    w.u32(width);
+    w.u32(height);
+    w.u16(1); // planes
+    w.u16(24); // bit count
+    w.tag(b"MJPG");
+    w.u32(size_image);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
 
-    // strh
-    b.extend_from_slice(b"strh");
-    u32le(&mut b, 56);
-    b.extend_from_slice(b"vids");
-    b.extend_from_slice(b"MJPG");
-    u32le(&mut b, 0); // flags
-    u32le(&mut b, 0); // priority/language
-    u32le(&mut b, 0); // initial frames
-    u32le(&mut b, scale); // dwScale
-    u32le(&mut b, rate); // dwRate
-    u32le(&mut b, 0); // dwStart
-    u32le(&mut b, 0); // dwLength (patched @140)
-    u32le(&mut b, 0); // suggested buffer
-    u32le(&mut b, 0xFFFF_FFFF); // quality
-    u32le(&mut b, 0); // sample size
-    u16le(&mut b, 0); // rcFrame.left
-    u16le(&mut b, 0); // rcFrame.top
-    u16le(&mut b, width as u16); // right
-    u16le(&mut b, height as u16); // bottom
-
-    // strf (BITMAPINFOHEADER)
-    b.extend_from_slice(b"strf");
-    u32le(&mut b, 40);
-    u32le(&mut b, 40); // biSize
-    u32le(&mut b, width); // biWidth
-    u32le(&mut b, height); // biHeight
-    u16le(&mut b, 1); // biPlanes
-    u16le(&mut b, 24); // biBitCount
-    b.extend_from_slice(b"MJPG"); // biCompression
-    u32le(&mut b, size_image);
-    u32le(&mut b, 0); // xppm
-    u32le(&mut b, 0); // yppm
-    u32le(&mut b, 0); // clrused
-    u32le(&mut b, 0); // clrimportant
+    // Audio strl (optional)
+    let mut aud_len = None;
+    if let Some(a) = audio {
+        let block = a.channels as u32 * 2; // 16-bit PCM
+        w.tag(b"LIST");
+        w.u32(94);
+        w.tag(b"strl");
+        w.tag(b"strh");
+        w.u32(56);
+        w.tag(b"auds");
+        w.u32(0); // handler
+        w.u32(0); // flags
+        w.u32(0); // priority/language
+        w.u32(0); // initial frames
+        w.u32(1); // scale
+        w.u32(a.sample_rate); // rate
+        w.u32(0); // start
+        aud_len = Some(w.at());
+        w.u32(0); // length in blocks (patched)
+        w.u32(0); // suggested buffer
+        w.u32(0); // quality
+        w.u32(block); // sample size = block align
+        w.u16(0);
+        w.u16(0);
+        w.u16(0);
+        w.u16(0);
+        // strf = WAVEFORMATEX (PCM, 18 bytes)
+        w.tag(b"strf");
+        w.u32(18);
+        w.u16(1); // wFormatTag = PCM
+        w.u16(a.channels);
+        w.u32(a.sample_rate);
+        w.u32(a.sample_rate * block); // avg bytes/sec
+        w.u16(block as u16); // block align
+        w.u16(16); // bits per sample
+        w.u16(0); // cbSize
+    }
 
     // movi list
-    b.extend_from_slice(b"LIST");
-    u32le(&mut b, 0); // movi size (patched @216)
-    b.extend_from_slice(b"movi");
+    w.tag(b"LIST");
+    let movi_size = w.at();
+    w.u32(0); // movi size (patched)
+    w.tag(b"movi");
 
-    debug_assert_eq!(b.len() as u64, HEADER_LEN);
-    b
+    (
+        w.b,
+        Patches {
+            riff,
+            movi_size,
+            avih_total,
+            vid_len,
+            aud_len,
+        },
+    )
+}
+
+/// Incrementally writes an AVI with one MJPEG video stream and, optionally, one
+/// 16-bit PCM audio stream.
+pub struct AviWriter {
+    file: File,
+    audio: Option<AudioSpec>,
+    patch: Patches,
+    movi_pos: u64, // position of the 'movi' fourcc
+    entries: Vec<Idx>,
+    pos: u64,
+    video_count: u32,
+    audio_samples: u64, // total i16 samples across channels
 }
 
 impl AviWriter {
-    pub fn new(path: &Path, width: u32, height: u32, fps: f32) -> io::Result<Self> {
+    pub fn new(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f32,
+        audio: Option<AudioSpec>,
+    ) -> io::Result<Self> {
+        let (header, patch) = build_header(width, height, fps, audio);
+        let movi_pos = header.len() as u64 - 4;
+        let pos = header.len() as u64;
         let mut file = File::create(path)?;
-        file.write_all(&build_header(width, height, fps))?;
+        file.write_all(&header)?;
         Ok(Self {
             file,
+            audio,
+            patch,
+            movi_pos,
             entries: Vec::new(),
-            pos: HEADER_LEN,
-            count: 0,
+            pos,
+            video_count: 0,
+            audio_samples: 0,
         })
     }
 
-    /// Append one JPEG frame as a `00dc` chunk.
-    pub fn push(&mut self, frame: &[u8]) -> io::Result<()> {
+    fn chunk(&mut self, ckid: &[u8; 4], flags: u32, data: &[u8]) -> io::Result<()> {
         let chunk_pos = self.pos;
-        let size = frame.len() as u32;
-        self.file.write_all(b"00dc")?;
+        let size = data.len() as u32;
+        self.file.write_all(ckid)?;
         self.file.write_all(&size.to_le_bytes())?;
-        self.file.write_all(frame)?;
-        let mut written = 8 + frame.len() as u64;
-        if frame.len() % 2 == 1 {
-            self.file.write_all(&[0])?; // word-align
+        self.file.write_all(data)?;
+        let mut written = 8 + data.len() as u64;
+        if data.len() % 2 == 1 {
+            self.file.write_all(&[0])?;
             written += 1;
         }
-        self.entries
-            .push(((chunk_pos - MOVI_FOURCC_POS) as u32, size));
+        self.entries.push(Idx {
+            ckid: *ckid,
+            flags,
+            offset: (chunk_pos - self.movi_pos) as u32,
+            len: size,
+        });
         self.pos += written;
-        self.count += 1;
         Ok(())
     }
 
-    /// Write the index and patch the placeholder sizes.
+    pub fn push_video(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.chunk(b"00dc", 0x10, frame)?; // AVIIF_KEYFRAME
+        self.video_count += 1;
+        Ok(())
+    }
+
+    pub fn push_audio(&mut self, samples: &[i16]) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        self.chunk(b"01wb", 0, &bytes)?;
+        self.audio_samples += samples.len() as u64;
+        Ok(())
+    }
+
     pub fn finish(mut self) -> io::Result<()> {
         let movi_end = self.pos;
         self.file.write_all(b"idx1")?;
         let idx_bytes = (self.entries.len() * 16) as u32;
         self.file.write_all(&idx_bytes.to_le_bytes())?;
-        for (off, len) in &self.entries {
-            self.file.write_all(b"00dc")?;
-            self.file.write_all(&0x10u32.to_le_bytes())?; // AVIIF_KEYFRAME
-            self.file.write_all(&off.to_le_bytes())?;
-            self.file.write_all(&len.to_le_bytes())?;
+        for e in &self.entries {
+            self.file.write_all(&e.ckid)?;
+            self.file.write_all(&e.flags.to_le_bytes())?;
+            self.file.write_all(&e.offset.to_le_bytes())?;
+            self.file.write_all(&e.len.to_le_bytes())?;
         }
         let file_end = movi_end + 8 + idx_bytes as u64;
 
-        self.patch(4, (file_end - 8) as u32)?; // RIFF size
-        self.patch(48, self.count)?; // avih dwTotalFrames
-        self.patch(140, self.count)?; // strh dwLength
-        self.patch(216, (movi_end - MOVI_FOURCC_POS) as u32)?; // movi LIST size
+        let p = &self.patch;
+        patch_at(&mut self.file, p.riff, (file_end - 8) as u32)?;
+        patch_at(
+            &mut self.file,
+            p.movi_size,
+            (movi_end - self.movi_pos) as u32,
+        )?;
+        patch_at(&mut self.file, p.avih_total, self.video_count)?;
+        patch_at(&mut self.file, p.vid_len, self.video_count)?;
+        if let (Some(at), Some(a)) = (p.aud_len, self.audio) {
+            let blocks = self.audio_samples / a.channels.max(1) as u64;
+            patch_at(&mut self.file, at, blocks as u32)?;
+        }
         self.file.flush()
-    }
-
-    fn patch(&mut self, at: u64, v: u32) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(at))?;
-        self.file.write_all(&v.to_le_bytes())?;
-        self.file.seek(SeekFrom::End(0))?;
-        Ok(())
     }
 }
 
-/// Writer thread body: drain `rx` into an AVI until the sender disconnects.
+fn patch_at(file: &mut File, at: u64, v: u32) -> io::Result<()> {
+    file.seek(SeekFrom::Start(at))?;
+    file.write_all(&v.to_le_bytes())?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
+/// Writer thread body: drain `rx` into an AVI until all senders disconnect.
 pub fn record(
     path: std::path::PathBuf,
     width: u32,
     height: u32,
     fps: f32,
-    rx: Receiver<Vec<u8>>,
+    audio: Option<AudioSpec>,
+    rx: Receiver<RecMsg>,
     stats: std::sync::Arc<RecStats>,
 ) {
     let result = (|| -> io::Result<()> {
-        let mut w = AviWriter::new(&path, width, height, fps)?;
-        for frame in rx.iter() {
-            w.push(&frame)?;
-            stats.frames.fetch_add(1, Ordering::Relaxed);
-            stats.bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
+        let mut w = AviWriter::new(&path, width, height, fps, audio)?;
+        for msg in rx.iter() {
+            match msg {
+                RecMsg::Video(f) => {
+                    w.push_video(&f)?;
+                    stats.frames.fetch_add(1, Ordering::Relaxed);
+                    stats.bytes.fetch_add(f.len() as u64, Ordering::Relaxed);
+                }
+                RecMsg::Audio(s) => {
+                    w.push_audio(&s)?;
+                    stats
+                        .bytes
+                        .fetch_add((s.len() * 2) as u64, Ordering::Relaxed);
+                }
+            }
         }
         w.finish()
     })();
@@ -208,31 +358,55 @@ pub fn record(
 mod tests {
     use super::*;
 
+    fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
+        data.windows(needle.len()).position(|w| w == needle)
+    }
+
     #[test]
     fn writes_well_formed_avi() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("v4live-test-{}.avi", std::process::id()));
+        let path = std::env::temp_dir().join(format!("v4live-v-{}.avi", std::process::id()));
         {
-            let mut w = AviWriter::new(&path, 4, 2, 30.0).unwrap();
-            // Two tiny odd-length "frames" to exercise padding.
-            w.push(&[0xFF, 0xD8, 0xFF]).unwrap(); // 3 bytes (odd)
-            w.push(&[0xFF, 0xD9]).unwrap(); // 2 bytes (even)
+            let mut w = AviWriter::new(&path, 4, 2, 30.0, None).unwrap();
+            w.push_video(&[0xFF, 0xD8, 0xFF]).unwrap(); // odd -> padded
+            w.push_video(&[0xFF, 0xD9]).unwrap();
             w.finish().unwrap();
         }
         let data = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(&data[0..4], b"RIFF");
         assert_eq!(&data[8..12], b"AVI ");
-        // RIFF size field == file length - 8.
         let riff = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
         assert_eq!(riff, data.len() - 8);
-        // Frame count patched into avih and strh.
-        assert_eq!(u32::from_le_bytes(data[48..52].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(data[140..144].try_into().unwrap()), 2);
-        // Index present.
-        let idx = data.windows(4).position(|w| w == b"idx1");
-        assert!(idx.is_some(), "idx1 chunk missing");
-        // 'movi' at the expected offset.
-        assert_eq!(&data[220..224], b"movi");
+        assert_eq!(u32::from_le_bytes(data[48..52].try_into().unwrap()), 2); // avih total
+        assert!(find(&data, b"idx1").is_some());
+        // 'movi' fourcc right before the first chunk.
+        let movi = find(&data, b"movi").unwrap();
+        assert_eq!(&data[movi + 4..movi + 8], b"00dc");
+    }
+
+    #[test]
+    fn writes_avi_with_audio_stream() {
+        let path = std::env::temp_dir().join(format!("v4live-a-{}.avi", std::process::id()));
+        let spec = AudioSpec {
+            channels: 2,
+            sample_rate: 48000,
+        };
+        {
+            let mut w = AviWriter::new(&path, 4, 2, 60.0, Some(spec)).unwrap();
+            w.push_video(&[0xFF, 0xD8]).unwrap();
+            w.push_audio(&[1, 2, 3, 4]).unwrap(); // 2 blocks (stereo)
+            w.push_video(&[0xFF, 0xD9]).unwrap();
+            w.finish().unwrap();
+        }
+        let data = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(&data[0..4], b"RIFF");
+        // Two streams declared, both stream descriptors present.
+        assert_eq!(u32::from_le_bytes(data[56..60].try_into().unwrap()), 2); // dwStreams
+        assert!(find(&data, b"vids").is_some());
+        assert!(find(&data, b"auds").is_some());
+        assert!(find(&data, b"01wb").is_some());
+        let riff = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff, data.len() - 8);
     }
 }

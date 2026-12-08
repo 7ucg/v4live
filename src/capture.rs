@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,13 +20,14 @@ use v4l::{Device, Format, FourCC};
 
 use crate::decode;
 use crate::frame::{DecodedFrame, LatestSlot, RawFrame};
-use crate::recorder::RecStats;
+use crate::recorder::{RecMsg, RecStats};
 
 /// Recording tap: the capture thread forwards raw (JPEG) frames here while a
 /// recording is active. Bounded so a slow disk drops frames instead of stalling
-/// capture; drops are counted.
+/// capture; drops are counted. The channel is shared with the audio tap and
+/// drained by the writer thread (owned by the UI).
 struct RecSink {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<RecMsg>,
     stats: Arc<RecStats>,
 }
 
@@ -135,34 +136,16 @@ impl Pipeline {
         }
     }
 
-    /// Begin writing captured frames to `path` as a Motion-JPEG AVI. Returns
-    /// the shared stats to watch. Only meaningful for an MJPEG stream (the
-    /// caller gates this); the writer thread ends when recording stops.
-    pub fn start_recording(
-        &self,
-        path: PathBuf,
-        width: u32,
-        height: u32,
-        fps: f32,
-    ) -> Arc<RecStats> {
-        let stats = Arc::new(RecStats::default());
-        // Depth ~1s at 240fps; full => drop (counted), never stall capture.
-        let (tx, rx) = sync_channel::<Vec<u8>>(256);
-        let writer_stats = stats.clone();
-        std::thread::Builder::new()
-            .name("record".into())
-            .spawn(move || crate::recorder::record(path, width, height, fps, rx, writer_stats))
-            .expect("spawn record thread");
-        *self.rec.lock().unwrap() = Some(RecSink {
-            tx,
-            stats: stats.clone(),
-        });
-        stats
+    /// Install the recording tap: the capture thread forwards each JPEG frame
+    /// to `tx` (as `RecMsg::Video`) until detached. The writer thread and the
+    /// channel are owned by the caller (UI), which also wires in the audio tap.
+    pub fn attach_recorder(&self, tx: SyncSender<RecMsg>, stats: Arc<RecStats>) {
+        *self.rec.lock().unwrap() = Some(RecSink { tx, stats });
     }
 
-    /// Stop recording: drop the sender so the writer flushes the index and
-    /// closes the file.
-    pub fn stop_recording(&self) {
+    /// Remove the tap; dropping the sender lets the writer flush and close once
+    /// the audio sender is also gone.
+    pub fn detach_recorder(&self) {
         *self.rec.lock().unwrap() = None;
     }
 }
@@ -253,7 +236,7 @@ fn capture_loop(
 
                 // Recording tap (JPEG copy); drop on back-pressure, never stall.
                 if let Some(sink) = rec.lock().unwrap().as_ref() {
-                    match sink.tx.try_send(bytes.clone()) {
+                    match sink.tx.try_send(RecMsg::Video(bytes.clone())) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
                             sink.stats.dropped.fetch_add(1, Ordering::Relaxed);
