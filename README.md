@@ -116,24 +116,42 @@ in v4live should match this reference output.
 
 ## 4K / 120 Hz / HDR / ALLM — what the software can and cannot do
 
-These are **capture-card** properties, not viewer-software properties. v4live
-can only display what the card delivers over V4L2:
+Resolution and FPS are **capture-card + USB-link** properties, not viewer
+properties. v4live displays whatever modes the card exposes over V4L2.
 
-- **Resolution / FPS** are capped by the card and its USB link. A USB 2.0 card
-  (480 Mbps — e.g. the "Guermok USB2 Video", `bcdUSB 2.00`) tops out around
-  **1080p60 MJPEG**; 4K and 120 fps simply do not fit the bus and are not
-  offered by the device. "4K60" on the box is the HDMI **input/loop-through**
-  max, not the capture resolution. 4K/120 capture needs a USB 3.x or PCIe
-  HDMI 2.1 card.
-- **HDR**: generic UVC cards capture 8-bit SDR (MJPEG/YUYV, BT.601/709) and do
-  not pass HDR10/BT.2020/PQ metadata to V4L2. There is no HDR signal for any
-  viewer to show. HDR needs a card with HDR passthrough/capture.
-- **ALLM and what the console detects (4K/120/HDR)** are negotiated over HDMI
-  via the **card's EDID** between the console and the card (the sink). The PC
-  is downstream of USB and cannot influence that EDID, so no PC software —
-  v4live included — can make a PS5 believe 4K/120/HDR/ALLM are available.
-  That requires a card whose HDMI-in EDID advertises those modes (or an inline
-  HDMI EDID emulator plus a card that can actually capture the result).
+**USB 2.0 vs USB 3.0 mode is decisive.** These cards (e.g. the Guermok
+USB-C 4K card) run in one of two modes depending on how they are connected:
+
+| Link        | MJPEG modes the card offers                                  |
+|-------------|--------------------------------------------------------------|
+| **USB 3.0** | 4096x2160@60, 3840x2160@60, 2560x1440@144/120, 1920x1080@240/144/120, … |
+| **USB 2.0** | 1920x1080@60, 1280x720@60, … (what fits 480 Mbps)            |
+
+If the device enumerates as `bcdUSB 2.00` / 480 Mbps (`lsusb -t` shows the
+video node at `480M`), it is stuck in USB 2.0 mode and you only get ~1080p60.
+To unlock the 4K/120/144 modes:
+
+- Plug the card into a real **USB 3.x port** — a SuperSpeed root hub
+  (`lsusb -t` shows `5000M`/`10000M`); on a PC usually a **blue / "SS"** USB-A
+  port or a USB-C 3.x port.
+- Use a **USB 3 cable / the USB 3 side of the adapter**. A USB-2-only cable or
+  hub caps the link no matter which port it ends in.
+- If it still shows 480M, **flip the USB-C plug 180°** (the SuperSpeed lanes
+  are orientation-dependent on some cables), and feed the card's **PD** port
+  for stable 4K.
+
+Once on a SuperSpeed link the card re-enumerates and v4live lists the 4K/high-
+refresh modes in its dropdowns.
+
+- **What the console detects (4K/120/HDR/ALLM)** is negotiated over HDMI via
+  the **card's EDID** between the console and the card (the sink). The PC is
+  downstream of USB and cannot change that EDID, so no PC software can set it.
+  Many of these cards present a fuller EDID (up to their HDMI-in max, here
+  4K60) once in USB 3.0 mode, so fixing the link above often also lets the
+  console pick higher output modes. The HDMI input is HDMI-2.0-class (4K60),
+  so true 4K120 (HDMI 2.1) is beyond this card.
+- **HDR**: this generic UVC card captures 8-bit SDR (MJPEG/YUYV, BT.601/709)
+  and does not pass HDR10/BT.2020/PQ metadata to V4L2.
 
 ## Notes & limits
 
