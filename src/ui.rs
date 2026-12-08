@@ -1159,6 +1159,10 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(egui::Key::H)) {
                 self.settings.clean_view = !self.settings.clean_view;
             }
+            // Esc leaves clean view (common convention, in case H isn't known).
+            if self.settings.clean_view && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.settings.clean_view = false;
+            }
         }
 
         self.poll_detect();
@@ -1190,6 +1194,21 @@ impl eframe::App for App {
             if self.settings.show_graph {
                 self.graph_panel(ui);
             }
+        } else {
+            // Always-visible way back out (the top bar's button is hidden here).
+            egui::Window::new("clean_exit")
+                .title_bar(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+                .show(&ctx, |ui| {
+                    if ui
+                        .button("🖥 Show UI")
+                        .on_hover_text("Leave clean view (H or Esc)")
+                        .clicked()
+                    {
+                        self.settings.clean_view = false;
+                    }
+                });
         }
         self.preview(ui);
 
@@ -1384,7 +1403,7 @@ impl App {
                 }
                 if ui
                     .button("🖥 Clean")
-                    .on_hover_text("Hide all panels — video only (H to toggle back)")
+                    .on_hover_text("Hide all panels — video only (⌨ H or Esc, or the Show UI button)")
                     .clicked()
                 {
                     self.settings.clean_view = true;
