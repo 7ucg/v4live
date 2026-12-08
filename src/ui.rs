@@ -132,6 +132,13 @@ pub struct App {
     detecting: Option<JoinHandle<Option<crate::autodetect::Detected>>>,
     detect_status: Option<String>,
 
+    /// Recent error messages (newest last), also appended to `log_path`.
+    errors: VecDeque<String>,
+    /// Last seen per-source error, so a persistent status is logged only once.
+    last_cap_err: Option<String>,
+    last_audio_err: Option<String>,
+    log_path: Option<std::path::PathBuf>,
+
     settings: Settings,
     show_settings: bool,
     /// Last fullscreen state we pushed to the viewport, so we only send a
@@ -156,6 +163,10 @@ impl App {
             audio_error: None,
             detecting: None,
             detect_status: None,
+            errors: VecDeque::new(),
+            last_cap_err: None,
+            last_audio_err: None,
+            log_path: error_log_path(),
             sel_dev: 0,
             sel_fmt: 0,
             sel_size: 0,
@@ -267,6 +278,49 @@ impl App {
 
     fn stop(&mut self) {
         self.pipeline = None;
+    }
+
+    /// Append an error to the in-UI history and the persistent log file.
+    fn note_error(&mut self, msg: String) {
+        if let Some(path) = &self.log_path {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{secs}\t{msg}");
+            }
+        }
+        self.errors.push_back(msg);
+        while self.errors.len() > 50 {
+            self.errors.pop_front();
+        }
+    }
+
+    /// Pick up any new capture/audio error and record it once per change.
+    fn collect_errors(&mut self) {
+        let cap = self
+            .pipeline
+            .as_ref()
+            .and_then(|p| p.status.lock().unwrap().error.clone());
+        if cap != self.last_cap_err {
+            self.last_cap_err = cap.clone();
+            if let Some(e) = cap {
+                self.note_error(format!("capture: {e}"));
+            }
+        }
+        let au = self.audio_error.clone();
+        if au != self.last_audio_err {
+            self.last_audio_err = au.clone();
+            if let Some(e) = au {
+                self.note_error(format!("audio: {e}"));
+            }
+        }
     }
 
     /// Start audio monitoring with the selected input, or stop it if running.
@@ -419,6 +473,19 @@ fn short_audio(name: &str) -> String {
     }
 }
 
+/// Where persistent error logs go: `$XDG_STATE_HOME/v4live/v4live.log` (or
+/// `~/.local/state/...`). Creates the directory; returns None if HOME is unset.
+fn error_log_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        })?;
+    let dir = base.join("v4live");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("v4live.log"))
+}
+
 fn ewma(cur: f32, sample: f32) -> f32 {
     if cur == 0.0 {
         sample
@@ -448,6 +515,7 @@ impl eframe::App for App {
         }
 
         self.poll_detect();
+        self.collect_errors();
         self.maybe_auto_start();
         if self.detecting.is_some() {
             ctx.request_repaint(); // keep polling the detection job
@@ -560,6 +628,7 @@ impl App {
                     .and_then(|s| s.intervals.get(self.sel_fps))
                     .map(|(n, d)| format!("{:.0} fps", enumerate::interval_fps(*n, *d)))
                     .unwrap_or_else(|| "—".into());
+                let mut fps_changed = false;
                 egui::ComboBox::from_label("FPS")
                     .selected_text(fps_label)
                     .width(110.0)
@@ -572,35 +641,51 @@ impl App {
                         {
                             for (i, (n, d)) in s.intervals.iter().enumerate() {
                                 let txt = format!("{:.2} fps", enumerate::interval_fps(*n, *d));
-                                ui.selectable_value(&mut self.sel_fps, i, txt);
+                                fps_changed |=
+                                    ui.selectable_value(&mut self.sel_fps, i, txt).changed();
                             }
                         }
                     });
+
+                // Live-apply: if a stream is running and the mode selection
+                // changed, restart it on the new format immediately.
+                if self.pipeline.is_some()
+                    && (changed || fmt_changed || size_changed || fps_changed)
+                {
+                    self.start();
+                }
             });
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let running = self.pipeline.is_some();
+                let detecting = self.detecting.is_some();
+
+                let green = egui::Color32::from_rgb(0x2e, 0x7d, 0x32);
+                let red = egui::Color32::from_rgb(0x8e, 0x24, 0x24);
+                let blue = egui::Color32::from_rgb(0x15, 0x65, 0xc0);
+
                 if ui
-                    .add_enabled(!running, egui::Button::new("▶ Start"))
+                    .add_enabled(!running, egui::Button::new("▶ Start").fill(green))
+                    .on_hover_text("Start capture on the selected device/format")
                     .clicked()
                 {
                     self.start();
                 }
                 if ui
-                    .add_enabled(running, egui::Button::new("■ Stop"))
+                    .add_enabled(running, egui::Button::new("■ Stop").fill(red))
+                    .on_hover_text("Stop capture")
                     .clicked()
                 {
                     self.stop();
                 }
-                let detecting = self.detecting.is_some();
                 let auto_txt = if detecting {
                     "⏳ Detecting…"
                 } else {
                     "⚡ Auto"
                 };
                 if ui
-                    .add_enabled(!detecting, egui::Button::new(auto_txt))
+                    .add_enabled(!detecting, egui::Button::new(auto_txt).fill(blue))
                     .on_hover_text(format!(
                         "Measure what the source delivers and pick the best mode ('{}' profile)",
                         self.settings.profile.label()
@@ -609,7 +694,11 @@ impl App {
                 {
                     self.start_detect();
                 }
-                if ui.button("⟳ Refresh").clicked() {
+                if ui
+                    .button("⟳ Refresh")
+                    .on_hover_text("Re-scan video + audio devices")
+                    .clicked()
+                {
                     self.refresh_devices();
                 }
                 let fs_txt = if self.settings.fullscreen {
@@ -617,10 +706,18 @@ impl App {
                 } else {
                     "⛶ Fullscreen"
                 };
-                if ui.button(fs_txt).on_hover_text("F11").clicked() {
+                if ui
+                    .button(fs_txt)
+                    .on_hover_text("Toggle fullscreen (F11)")
+                    .clicked()
+                {
                     self.settings.fullscreen = !self.settings.fullscreen;
                 }
-                if ui.button("⚙ Settings").clicked() {
+                if ui
+                    .button("⚙ Settings")
+                    .on_hover_text("View options, profiles, auto mode")
+                    .clicked()
+                {
                     self.show_settings = !self.show_settings;
                 }
 
@@ -929,6 +1026,28 @@ impl App {
                     }
                 } else {
                     ui.weak("Pick a device/format and press Start.");
+                }
+
+                if !self.errors.is_empty() {
+                    ui.separator();
+                    egui::CollapsingHeader::new(format!("⚠ Errors ({})", self.errors.len())).show(
+                        ui,
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    for e in self.errors.iter().rev() {
+                                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                                    }
+                                });
+                            if let Some(p) = &self.log_path {
+                                ui.weak(format!("Saved to {}", p.display()));
+                            }
+                            if ui.button("Clear").clicked() {
+                                self.errors.clear();
+                            }
+                        },
+                    );
                 }
             });
     }
