@@ -25,13 +25,17 @@ fn main() -> eframe::Result<()> {
             .take_while(|a| !a.starts_with('-'))
             .cloned()
             .collect();
-        // Args after --probe: an optional /dev path and an optional 4-char fourcc.
+        // Args after --probe: optional /dev path, 4-char fourcc, and WxH size.
         let dev = rest.iter().find(|a| a.contains('/')).cloned();
         let fourcc = rest
             .iter()
             .find(|a| a.len() == 4 && !a.contains('/'))
             .cloned();
-        probe(dev, fourcc);
+        let size = rest.iter().find_map(|a| {
+            let (w, h) = a.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        });
+        probe(dev, fourcc, size);
         return Ok(());
     }
 
@@ -60,7 +64,7 @@ fn main() -> eframe::Result<()> {
 /// Headless end-to-end probe: run the real capture+decode pipeline for ~3s on
 /// one device and report negotiated format, decoded frames, measured latency
 /// and FPS. Proves the hardware path without opening a window.
-fn probe(dev_filter: Option<String>, fourcc: Option<String>) {
+fn probe(dev_filter: Option<String>, fourcc: Option<String>, want_size: Option<(u32, u32)>) {
     use std::time::{Duration, Instant};
 
     let devices = enumerate::enumerate();
@@ -90,7 +94,19 @@ fn probe(dev_filter: Option<String>, fourcc: Option<String>) {
         println!("Device has no supported format.");
         return;
     };
-    let size = fmt.sizes.first().expect("format has a size");
+    // Pick the requested size if given, else the highest-resolution one.
+    let size = match want_size {
+        Some((w, h)) => fmt
+            .sizes
+            .iter()
+            .find(|s| s.width == w && s.height == h)
+            .unwrap_or_else(|| panic!("size {w}x{h} not offered for this format")),
+        None => fmt
+            .sizes
+            .iter()
+            .max_by_key(|s| s.width * s.height)
+            .expect("format has a size"),
+    };
     let interval = size.intervals.first().copied().unwrap_or((1, 30));
 
     println!(
