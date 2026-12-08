@@ -461,10 +461,13 @@ impl App {
                 self.auto_started_path = None;
             }
         }
+        // Preserve the audio selection by name (not index), so a re-enumeration
+        // never silently points recording/monitoring at a different input.
+        let keep_audio = self.audio_devices.get(self.sel_audio).cloned();
         self.audio_devices = crate::audio::input_devices();
-        if self.sel_audio >= self.audio_devices.len() {
-            self.sel_audio = 0;
-        }
+        self.sel_audio = keep_audio
+            .and_then(|name| self.audio_devices.iter().position(|n| *n == name))
+            .unwrap_or_else(|| crate::audio::preferred_input(&self.audio_devices).unwrap_or(0));
         self.clamp_selection();
     }
 
@@ -615,13 +618,21 @@ impl App {
         // we record video only and note it.
         let mut audio_spec = None;
         if self.settings.record_audio {
-            let name = self.audio_devices.get(self.sel_audio).cloned();
-            match crate::audio::start_record(name.as_deref(), tx.clone()) {
-                Ok((stream, spec)) => {
-                    self.rec_audio_stream = Some(stream);
-                    audio_spec = Some(spec);
-                }
-                Err(e) => self.note_error(format!("recording audio: {e} — recording video only")),
+            // Only ever record the input shown in the dropdown — never fall back
+            // to the OS default microphone (that would capture an unrelated mic
+            // the user never picked). No selection → video only.
+            match self.audio_devices.get(self.sel_audio).cloned() {
+                Some(name) => match crate::audio::start_record(Some(&name), tx.clone()) {
+                    Ok((stream, spec)) => {
+                        self.rec_audio_stream = Some(stream);
+                        audio_spec = Some(spec);
+                    }
+                    Err(e) => {
+                        self.note_error(format!("recording audio: {e} — recording video only"))
+                    }
+                },
+                None => self
+                    .note_error("recording audio: no input selected — recording video only".into()),
             }
         }
 
