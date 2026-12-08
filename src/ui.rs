@@ -294,7 +294,12 @@ pub struct App {
 
     audio: Option<crate::audio::AudioMonitor>,
     audio_devices: Vec<String>,
-    sel_audio: usize,
+    /// Index of the selected input, or None when nothing is chosen/present —
+    /// never a fail-open fallback to device 0 (that would be an unrelated mic).
+    sel_audio: Option<usize>,
+    /// The chosen input's name, remembered across unplug/re-enumeration so the
+    /// selection is restored on replug and persisted; None = never chosen.
+    audio_name: Option<String>,
     audio_error: Option<String>,
     volume: crate::audio::Volume,
 
@@ -353,13 +358,23 @@ impl App {
 
         // Restore the saved selection (by value); default to MJPEG otherwise.
         let (sel_dev, sel_fmt, sel_size, sel_fps) = resolve_selection(&devices, cfg.as_ref());
-        // Saved audio input, else auto-pick the card's input.
-        let sel_audio = cfg
+        // Saved audio input by name; if absent and never chosen, auto-pick the
+        // card's input and remember it; otherwise no selection (no fail-open).
+        let mut audio_name = cfg.as_ref().and_then(|c| c.audio_input.clone());
+        let sel_audio = match audio_name
             .as_ref()
-            .and_then(|c| c.audio_input.as_ref())
             .and_then(|name| audio_devices.iter().position(|n| n == name))
-            .or_else(|| crate::audio::preferred_input(&audio_devices))
-            .unwrap_or(0);
+        {
+            Some(i) => Some(i),
+            None if audio_name.is_none() => {
+                let i = crate::audio::preferred_input(&audio_devices);
+                if let Some(idx) = i {
+                    audio_name = audio_devices.get(idx).cloned();
+                }
+                i
+            }
+            None => None,
+        };
         let settings = cfg.as_ref().map(|c| c.settings.clone()).unwrap_or_default();
         let volume = crate::audio::Volume::new(cfg.as_ref().map(|c| c.volume).unwrap_or(1.0));
         let output_dir = cfg
@@ -372,6 +387,7 @@ impl App {
             devices,
             audio: None,
             sel_audio,
+            audio_name,
             audio_devices,
             audio_error: None,
             volume,
@@ -422,7 +438,7 @@ impl App {
         let iv = size.and_then(|s| s.intervals.get(self.sel_fps));
         Config {
             settings: self.settings.clone(),
-            audio_input: self.audio_devices.get(self.sel_audio).cloned(),
+            audio_input: self.audio_name.clone(),
             volume: self.volume.get(),
             dev_path: dev.map(|d| d.path.to_string_lossy().into_owned()),
             fourcc: fmt.map(|f| f.fourcc_str()),
@@ -461,14 +477,32 @@ impl App {
                 self.auto_started_path = None;
             }
         }
-        // Preserve the audio selection by name (not index), so a re-enumeration
-        // never silently points recording/monitoring at a different input.
-        let keep_audio = self.audio_devices.get(self.sel_audio).cloned();
         self.audio_devices = crate::audio::input_devices();
-        self.sel_audio = keep_audio
-            .and_then(|name| self.audio_devices.iter().position(|n| *n == name))
-            .unwrap_or_else(|| crate::audio::preferred_input(&self.audio_devices).unwrap_or(0));
+        self.resolve_audio();
         self.clamp_selection();
+    }
+
+    /// Resolve `sel_audio` from the remembered name: match it on the current
+    /// device list; if the name was never set, auto-pick the capture card's
+    /// input and remember it; otherwise leave it unselected (remembered device
+    /// absent). Never falls open to device 0.
+    fn resolve_audio(&mut self) {
+        let by_name = self
+            .audio_name
+            .as_ref()
+            .and_then(|name| self.audio_devices.iter().position(|n| n == name));
+        if by_name.is_some() {
+            self.sel_audio = by_name;
+            return;
+        }
+        if self.audio_name.is_none() {
+            if let Some(i) = crate::audio::preferred_input(&self.audio_devices) {
+                self.audio_name = self.audio_devices.get(i).cloned();
+                self.sel_audio = Some(i);
+                return;
+            }
+        }
+        self.sel_audio = None; // remembered input absent / none to pick
     }
 
     fn clamp_selection(&mut self) {
@@ -537,7 +571,8 @@ impl App {
             // unrelated microphone).
             if self.settings.auto_audio && self.audio.is_none() {
                 if let Some(i) = crate::audio::preferred_input(&self.audio_devices) {
-                    self.sel_audio = i;
+                    self.sel_audio = Some(i);
+                    self.audio_name = self.audio_devices.get(i).cloned();
                     self.toggle_audio();
                 }
             }
@@ -621,7 +656,11 @@ impl App {
             // Only ever record the input shown in the dropdown — never fall back
             // to the OS default microphone (that would capture an unrelated mic
             // the user never picked). No selection → video only.
-            match self.audio_devices.get(self.sel_audio).cloned() {
+            match self
+                .sel_audio
+                .and_then(|i| self.audio_devices.get(i))
+                .cloned()
+            {
                 Some(name) => match crate::audio::start_record(Some(&name), tx.clone()) {
                     Ok((stream, spec)) => {
                         self.rec_audio_stream = Some(stream);
@@ -757,8 +796,17 @@ impl App {
             self.audio = None;
             return;
         }
-        let name = self.audio_devices.get(self.sel_audio).cloned();
-        match crate::audio::AudioMonitor::start(name.as_deref(), &self.volume) {
+        // Require an explicitly selected input — never pass None, which would
+        // open the OS default microphone the user never chose.
+        let Some(name) = self
+            .sel_audio
+            .and_then(|i| self.audio_devices.get(i))
+            .cloned()
+        else {
+            self.audio_error = Some("no audio input selected".into());
+            return;
+        };
+        match crate::audio::AudioMonitor::start(Some(&name), &self.volume) {
             Ok(m) => {
                 self.audio = Some(m);
                 self.audio_error = None;
@@ -1218,8 +1266,8 @@ impl App {
                 // Audio monitor: input picker + on/off toggle.
                 let audio_on = self.audio.is_some();
                 let audio_label = self
-                    .audio_devices
-                    .get(self.sel_audio)
+                    .sel_audio
+                    .and_then(|i| self.audio_devices.get(i))
                     .map(|n| short_audio(n))
                     .unwrap_or_else(|| "— no audio in —".into());
                 let mut audio_changed = false;
@@ -1229,11 +1277,15 @@ impl App {
                     .show_ui(ui, |ui| {
                         for (i, n) in self.audio_devices.iter().enumerate() {
                             audio_changed |= ui
-                                .selectable_value(&mut self.sel_audio, i, short_audio(n))
+                                .selectable_value(&mut self.sel_audio, Some(i), short_audio(n))
                                 .on_hover_text(n)
                                 .changed();
                         }
                     });
+                // Remember the user's pick by name so it survives re-enumeration.
+                if audio_changed {
+                    self.audio_name = self.sel_audio.and_then(|i| self.audio_devices.get(i)).cloned();
+                }
                 let btn = if audio_on {
                     "🔈 Audio ✓"
                 } else {
