@@ -41,9 +41,12 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 - **Screenshot + recording**: 📸 saves the current frame as a PNG; ⏺ records
   the live MJPEG stream straight to an AVI (Motion-JPEG, a lossless *copy* — no
   re-encode, no ffmpeg) **with the card's audio muxed in** as a 16-bit PCM
-  track, via a bounded, drop-on-backpressure writer so capture never stalls.
-  Both land in a configurable folder (default `~/Videos/v4live`). Shortcuts:
-  Space start/stop, S screenshot, R record.
+  track. Video goes through a bounded, drop-on-backpressure channel so capture
+  never stalls; **audio has its own unbounded channel so it never drops**
+  (no clicks). By default the recorded frame rate is capped to ~60 fps so the
+  file stays playable (a 240 fps MJPEG chokes most players) — toggle it off for
+  every frame. Both land in a configurable folder (default `~/Videos/v4live`).
+  Shortcuts: Space start/stop, S screenshot, R record.
 - **Unicode / fonts**: loads system Noto/DejaVu fallback fonts when present, so
   non-Latin text and a wider symbol range render instead of tofu boxes.
 - **Persisted config**: settings, the selected device/format/resolution/FPS

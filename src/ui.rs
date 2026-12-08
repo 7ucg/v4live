@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::capture::{Pipeline, StreamConfig};
 use crate::enumerate::{self, DeviceInfo};
 use crate::hotplug::HotplugWatcher;
-use crate::recorder::{RecMsg, RecStats};
+use crate::recorder::RecStats;
 
 /// Hard cap on history length regardless of window, so memory stays bounded
 /// even at high FPS.
@@ -102,6 +102,7 @@ struct Settings {
     auto_audio: bool,
     log_drops: bool,
     record_audio: bool,
+    limit_rec_fps: bool,
     auto_restart: bool,
     fit: FitMode,
     flip_h: bool,
@@ -125,6 +126,7 @@ impl Default for Settings {
             auto_audio: true,
             log_drops: true,
             record_audio: true,
+            limit_rec_fps: true,
             auto_restart: true,
             fit: FitMode::Fit,
             flip_h: false,
@@ -714,9 +716,19 @@ impl App {
         let path = dir.join(format!("v4live-{}.avi", epoch_ms()));
         let fps = if fps > 0.0 { fps } else { 60.0 };
 
-        // One channel carries video (from the capture thread) and audio (from
-        // the input tap) to the writer thread we spawn here.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<RecMsg>(512);
+        // Limit the recorded frame rate so the file stays playable: a 240 fps
+        // MJPEG AVI chokes most players. Keep every stride-th frame, target ~60.
+        let stride = if self.settings.limit_rec_fps && fps > 90.0 {
+            (fps / 60.0).round().max(1.0) as u32
+        } else {
+            1
+        };
+        let eff_fps = fps / stride as f32;
+
+        // Separate channels: video is bounded (drops on back-pressure); audio is
+        // unbounded so it never drops (audio drops = clicks, not just stutter).
+        let (vtx, vrx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+        let (atx, arx) = std::sync::mpsc::channel::<Vec<i16>>();
         let stats = Arc::new(RecStats::default());
 
         // Optional audio tap. Keep the cpal stream on this (UI) thread. A second
@@ -733,7 +745,7 @@ impl App {
                 .cloned()
             {
                 Some(name) => {
-                    match crate::audio::start_record(Some(&name), tx.clone(), &self.audio_level) {
+                    match crate::audio::start_record(Some(&name), atx, &self.audio_level) {
                         Ok((stream, spec)) => {
                             self.rec_audio_stream = Some(stream);
                             audio_spec = Some(spec);
@@ -752,11 +764,13 @@ impl App {
         let wpath = path.clone();
         std::thread::Builder::new()
             .name("record".into())
-            .spawn(move || crate::recorder::record(wpath, w, h, fps, audio_spec, rx, writer_stats))
+            .spawn(move || {
+                crate::recorder::record(wpath, w, h, eff_fps, audio_spec, vrx, arx, writer_stats)
+            })
             .expect("spawn record thread");
 
         if let Some(pipe) = &self.pipeline {
-            pipe.attach_recorder(tx, stats.clone());
+            pipe.attach_recorder(vtx, stats.clone(), stride);
         }
         self.rec_stats = Some(stats);
         self.rec_started = Some(Instant::now());
@@ -1717,6 +1731,14 @@ impl App {
                 ui.checkbox(
                     &mut self.settings.record_audio,
                     "Record audio into the video (PCM)",
+                );
+                ui.checkbox(
+                    &mut self.settings.limit_rec_fps,
+                    "Limit recording to ~60 fps (playable file)",
+                )
+                .on_hover_text(
+                    "A 240 fps MJPEG file chokes most players. On keeps every \
+                     few frames to target ~60 fps; off records every frame.",
                 );
                 ui.weak(
                     "📸 Screenshot = PNG · ⏺ Record = MJPEG→AVI (lossless copy) + PCM audio.\n\

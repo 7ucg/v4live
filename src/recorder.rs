@@ -2,11 +2,11 @@
 //! AVI, copy-only for video (the frames are already JPEG) and 16-bit PCM for
 //! audio — no re-encode, no ffmpeg. Playable in VLC, mpv and most players.
 //!
-//! The writer runs on its own thread, fed one bounded channel of `RecMsg`s:
-//! video frames from the capture thread, audio buffers from the input callback.
-//! They arrive roughly in time order, so writing them in arrival order yields a
-//! normally-interleaved AVI. When the channel is full the sender drops instead
-//! of stalling capture.
+//! The writer runs on its own thread fed by TWO channels: a bounded video
+//! channel (drops on back-pressure so capture never stalls) and a separate
+//! unbounded audio channel (never dropped, so the PCM track stays click-free
+//! even while the video path is saturated). The writer drains all pending audio
+//! between video frames, so the two interleave roughly in time order.
 
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -14,12 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
-
-/// One item for the writer: a video frame (JPEG) or interleaved i16 audio.
-pub enum RecMsg {
-    Video(Vec<u8>),
-    Audio(Vec<i16>),
-}
+use std::time::Duration;
 
 /// PCM audio format of the recorded track.
 #[derive(Clone, Copy)]
@@ -319,33 +314,46 @@ fn patch_at(file: &mut File, at: u64, v: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Writer thread body: drain `rx` into an AVI until all senders disconnect.
+/// Writer thread body: mux video (bounded, droppable) and audio (unbounded,
+/// never dropped) into the AVI. Drains all pending audio between video frames so
+/// the tiny audio buffers never queue behind large JPEG frames. Ends when the
+/// video sender disconnects (recording stopped); then flushes any trailing
+/// audio and finalizes.
+#[allow(clippy::too_many_arguments)]
 pub fn record(
     path: std::path::PathBuf,
     width: u32,
     height: u32,
     fps: f32,
     audio: Option<AudioSpec>,
-    rx: Receiver<RecMsg>,
+    vrx: Receiver<Vec<u8>>,
+    arx: Receiver<Vec<i16>>,
     stats: std::sync::Arc<RecStats>,
 ) {
     let result = (|| -> io::Result<()> {
         let mut w = AviWriter::new(&path, width, height, fps, audio)?;
-        for msg in rx.iter() {
-            match msg {
-                RecMsg::Video(f) => {
+        let drain_audio = |w: &mut AviWriter| -> io::Result<()> {
+            while let Ok(s) = arx.try_recv() {
+                w.push_audio(&s)?;
+                stats
+                    .bytes
+                    .fetch_add((s.len() * 2) as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        loop {
+            drain_audio(&mut w)?;
+            match vrx.recv_timeout(Duration::from_millis(10)) {
+                Ok(f) => {
                     w.push_video(&f)?;
                     stats.frames.fetch_add(1, Ordering::Relaxed);
                     stats.bytes.fetch_add(f.len() as u64, Ordering::Relaxed);
                 }
-                RecMsg::Audio(s) => {
-                    w.push_audio(&s)?;
-                    stats
-                        .bytes
-                        .fetch_add((s.len() * 2) as u64, Ordering::Relaxed);
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+        drain_audio(&mut w)?; // trailing audio after video stopped
         w.finish()
     })();
     if let Err(e) = result {

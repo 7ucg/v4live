@@ -10,13 +10,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat};
 
-use crate::recorder::{AudioSpec, RecMsg};
+use crate::recorder::AudioSpec;
 
 /// Shared playback gain (linear), read by the output callback each buffer and
 /// written live by the UI slider. Survives monitor restarts.
@@ -260,7 +260,7 @@ impl AudioMonitor {
 /// exclusive — then the caller records video only).
 pub fn start_record(
     device_name: Option<&str>,
-    tx: SyncSender<RecMsg>,
+    tx: Sender<Vec<i16>>,
     level: &Level,
 ) -> Result<(cpal::Stream, AudioSpec), String> {
     let host = cpal::default_host();
@@ -292,8 +292,8 @@ pub fn start_record(
                     for &s in data {
                         buf.push(i16::from_sample(s));
                     }
-                    // Drop on back-pressure (brief audio gap) rather than block.
-                    let _ = tx.try_send(RecMsg::Audio(buf));
+                    // Unbounded send: audio is tiny and must not drop (clicks).
+                    let _ = tx.send(buf);
                 },
                 err_cb,
                 None,

@@ -20,15 +20,17 @@ use v4l::{Device, Format, FourCC};
 
 use crate::decode;
 use crate::frame::{DecodedFrame, LatestSlot, RawFrame};
-use crate::recorder::{RecMsg, RecStats};
+use crate::recorder::RecStats;
 
 /// Recording tap: the capture thread forwards raw (JPEG) frames here while a
 /// recording is active. Bounded so a slow disk drops frames instead of stalling
-/// capture; drops are counted. The channel is shared with the audio tap and
-/// drained by the writer thread (owned by the UI).
+/// capture; drops are counted. Audio has its own channel in the writer. `stride`
+/// records only every Nth frame (fps limit for a playable file).
 struct RecSink {
-    tx: SyncSender<RecMsg>,
+    tx: SyncSender<Vec<u8>>,
     stats: Arc<RecStats>,
+    stride: u32,
+    count: AtomicU64,
 }
 
 /// Minimal MMAP buffer depth. Low depth = low latency; 3 is a good floor that
@@ -136,11 +138,16 @@ impl Pipeline {
         }
     }
 
-    /// Install the recording tap: the capture thread forwards each JPEG frame
-    /// to `tx` (as `RecMsg::Video`) until detached. The writer thread and the
-    /// channel are owned by the caller (UI), which also wires in the audio tap.
-    pub fn attach_recorder(&self, tx: SyncSender<RecMsg>, stats: Arc<RecStats>) {
-        *self.rec.lock().unwrap() = Some(RecSink { tx, stats });
+    /// Install the recording tap: the capture thread forwards every `stride`-th
+    /// JPEG frame to `tx` until detached. The writer thread and channels are
+    /// owned by the caller (UI), which also wires in the audio tap.
+    pub fn attach_recorder(&self, tx: SyncSender<Vec<u8>>, stats: Arc<RecStats>, stride: u32) {
+        *self.rec.lock().unwrap() = Some(RecSink {
+            tx,
+            stats,
+            stride: stride.max(1),
+            count: AtomicU64::new(0),
+        });
     }
 
     /// Remove the tap; dropping the sender lets the writer flush and close once
@@ -234,14 +241,18 @@ fn capture_loop(
                 seq += 1;
                 let bytes = data[..used].to_vec();
 
-                // Recording tap (JPEG copy); drop on back-pressure, never stall.
+                // Recording tap (JPEG copy); keep every stride-th frame, drop on
+                // back-pressure, never stall.
                 if let Some(sink) = rec.lock().unwrap().as_ref() {
-                    match sink.tx.try_send(RecMsg::Video(bytes.clone())) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            sink.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    let n = sink.count.fetch_add(1, Ordering::Relaxed);
+                    if n % sink.stride as u64 == 0 {
+                        match sink.tx.try_send(bytes.clone()) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                sink.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(TrySendError::Disconnected(_)) => {}
                         }
-                        Err(TrySendError::Disconnected(_)) => {}
                     }
                 }
 
