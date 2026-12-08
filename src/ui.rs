@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -69,6 +69,7 @@ struct Settings {
     fullscreen: bool,
     auto_on_detect: bool,
     auto_audio: bool,
+    log_drops: bool,
     profile: Profile,
 }
 
@@ -85,6 +86,7 @@ impl Default for Settings {
             fullscreen: false,
             auto_on_detect: false,
             auto_audio: true,
+            log_drops: true,
             profile: Profile::Balanced,
         }
     }
@@ -138,6 +140,13 @@ pub struct App {
     last_cap_err: Option<String>,
     last_audio_err: Option<String>,
     log_path: Option<std::path::PathBuf>,
+    /// Dropped-frame count already written to the log, and when (rate-limited).
+    drop_logged: u64,
+    drop_log_at: Instant,
+
+    /// Running update check + its last result line.
+    update_check: Option<JoinHandle<String>>,
+    update_status: Option<String>,
 
     settings: Settings,
     show_settings: bool,
@@ -167,6 +176,10 @@ impl App {
             last_cap_err: None,
             last_audio_err: None,
             log_path: error_log_path(),
+            drop_logged: 0,
+            drop_log_at: Instant::now(),
+            update_check: None,
+            update_status: None,
             sel_dev: 0,
             sel_fmt: 0,
             sel_size: 0,
@@ -264,6 +277,8 @@ impl App {
             self.latency_ms = 0.0;
             self.display_fps = 0.0;
             self.last_present = None;
+            self.drop_logged = 0;
+            self.drop_log_at = Instant::now();
             // Auto-follow with audio — only on a positive match of the capture
             // card's own input, never a generic/unknown device (don't open an
             // unrelated microphone).
@@ -280,8 +295,8 @@ impl App {
         self.pipeline = None;
     }
 
-    /// Append an error to the in-UI history and the persistent log file.
-    fn note_error(&mut self, msg: String) {
+    /// Append one timestamped line to the persistent log file (if we have one).
+    fn append_log(&self, msg: &str) {
         if let Some(path) = &self.log_path {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -296,13 +311,20 @@ impl App {
                 let _ = writeln!(f, "{secs}\t{msg}");
             }
         }
+    }
+
+    /// Record a real error: log file + the in-UI "Errors" history.
+    fn note_error(&mut self, msg: String) {
+        self.append_log(&msg);
         self.errors.push_back(msg);
         while self.errors.len() > 50 {
             self.errors.pop_front();
         }
     }
 
-    /// Pick up any new capture/audio error and record it once per change.
+    /// Pick up any new capture/audio error (once per change) and, if enabled,
+    /// rate-limited dropped-frame counts — logged to file only, not the error
+    /// history (a dropped frame isn't a failure).
     fn collect_errors(&mut self) {
         let cap = self
             .pipeline
@@ -320,6 +342,40 @@ impl App {
             if let Some(e) = au {
                 self.note_error(format!("audio: {e}"));
             }
+        }
+
+        if self.settings.log_drops {
+            let dropped = self
+                .pipeline
+                .as_ref()
+                .map(|p| p.status.lock().unwrap().dropped_frames);
+            if let Some(dropped) = dropped {
+                if dropped > self.drop_logged
+                    && self.drop_log_at.elapsed() >= Duration::from_secs(2)
+                {
+                    let delta = dropped - self.drop_logged;
+                    self.drop_logged = dropped;
+                    self.drop_log_at = Instant::now();
+                    self.append_log(&format!("dropped {delta} frame(s) (total {dropped})"));
+                }
+            }
+        }
+    }
+
+    /// Kick off a GitHub update check on a background thread.
+    fn start_update_check(&mut self) {
+        if self.update_check.is_some() {
+            return;
+        }
+        self.update_status = Some("Checking …".into());
+        self.update_check = Some(std::thread::spawn(crate::update::check));
+    }
+
+    /// Poll a running update check; store its result when done.
+    fn poll_update(&mut self) {
+        if self.update_check.as_ref().is_some_and(|h| h.is_finished()) {
+            let h = self.update_check.take().unwrap();
+            self.update_status = Some(h.join().unwrap_or_else(|_| "update check failed".into()));
         }
     }
 
@@ -515,10 +571,11 @@ impl eframe::App for App {
         }
 
         self.poll_detect();
+        self.poll_update();
         self.collect_errors();
         self.maybe_auto_start();
-        if self.detecting.is_some() {
-            ctx.request_repaint(); // keep polling the detection job
+        if self.detecting.is_some() || self.update_check.is_some() {
+            ctx.request_repaint(); // keep polling background jobs
         }
         self.pump_frame(&ctx);
 
@@ -855,6 +912,34 @@ impl App {
                     ui.colored_label(COL_LAT, "■");
                     ui.checkbox(&mut s.show_lat, "Latency (ms)");
                 });
+                ui.separator();
+                ui.strong("Logging");
+                ui.checkbox(&mut s.log_drops, "Log dropped frames to the log file");
+
+                // `s` is no longer used below, so we can touch self again.
+                ui.separator();
+                ui.strong("About");
+                ui.label(format!(
+                    "v4live {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    crate::update::short_local()
+                ));
+                if let Some(p) = &self.log_path {
+                    ui.weak(format!("Log: {}", p.display()));
+                }
+                if ui
+                    .add_enabled(
+                        self.update_check.is_none(),
+                        egui::Button::new("Check for updates"),
+                    )
+                    .on_hover_text("Compares this build to the latest commit on GitHub (needs git)")
+                    .clicked()
+                {
+                    self.start_update_check();
+                }
+                if let Some(st) = &self.update_status {
+                    ui.weak(st);
+                }
             });
         self.show_settings = open;
     }

@@ -8,6 +8,7 @@ mod enumerate;
 mod frame;
 mod hotplug;
 mod ui;
+mod update;
 
 use eframe::egui;
 
