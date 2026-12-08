@@ -1,5 +1,6 @@
 //! v4live — zero-latency live viewer for USB UVC/V4L2 capture cards.
 
+mod audio;
 mod capture;
 mod decode;
 mod enumerate;

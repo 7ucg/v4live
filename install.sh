@@ -24,8 +24,11 @@ if [ ! -w "$(dirname "$PREFIX")" ] && [ "$(id -u)" -ne 0 ]; then
     SUDO="sudo"
 fi
 
+ICON_DIR="$PREFIX/share/icons/hicolor"
+
 uninstall() {
-    $SUDO rm -f "$BIN_DIR/$APP" "$DESKTOP_DIR/$APP.desktop"
+    $SUDO rm -f "$BIN_DIR/$APP" "$DESKTOP_DIR/$APP.desktop" \
+        "$ICON_DIR/scalable/apps/$APP.svg" "$ICON_DIR/256x256/apps/$APP.png"
     echo "Removed $APP from $PREFIX."
     exit 0
 }
@@ -65,6 +68,8 @@ main() {
 
     echo ">> Installing into $PREFIX ..."
     $SUDO install -Dm755 "$SRC_DIR/target/release/$APP" "$BIN_DIR/$APP"
+    $SUDO install -Dm644 "$SRC_DIR/assets/v4live.svg" "$ICON_DIR/scalable/apps/$APP.svg"
+    $SUDO install -Dm644 "$SRC_DIR/assets/v4live-256.png" "$ICON_DIR/256x256/apps/$APP.png"
     $SUDO install -d "$DESKTOP_DIR"
     $SUDO tee "$DESKTOP_DIR/$APP.desktop" >/dev/null <<EOF
 [Desktop Entry]
@@ -72,10 +77,12 @@ Type=Application
 Name=v4live
 Comment=Zero-latency V4L2 USB capture viewer
 Exec=$BIN_DIR/$APP
-Icon=camera-video
+Icon=v4live
 Terminal=false
 Categories=AudioVideo;Video;Player;
 EOF
+    command -v gtk-update-icon-cache >/dev/null 2>&1 &&
+        $SUDO gtk-update-icon-cache -qtf "$ICON_DIR" 2>/dev/null || true
 
     # Capture devices live in the 'video' group; add the user if missing.
     if ! id -nG "$USER" | tr ' ' '\n' | grep -qx video; then

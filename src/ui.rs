@@ -129,6 +129,11 @@ pub struct App {
     display_fps: f32,
     last_present: Option<Instant>,
 
+    audio: Option<crate::audio::AudioMonitor>,
+    audio_devices: Vec<String>,
+    sel_audio: usize,
+    audio_error: Option<String>,
+
     settings: Settings,
     show_settings: bool,
     /// Last fullscreen state we pushed to the viewport, so we only send a
@@ -145,6 +150,10 @@ impl App {
         let devices = enumerate::enumerate();
         App {
             devices,
+            audio: None,
+            audio_devices: crate::audio::input_devices(),
+            sel_audio: 0,
+            audio_error: None,
             sel_dev: 0,
             sel_fmt: 0,
             sel_size: 0,
@@ -180,6 +189,10 @@ impl App {
             if !self.devices.iter().any(|d| &d.path == p) {
                 self.auto_started_path = None;
             }
+        }
+        self.audio_devices = crate::audio::input_devices();
+        if self.sel_audio >= self.audio_devices.len() {
+            self.sel_audio = 0;
         }
         self.clamp_selection();
     }
@@ -243,6 +256,22 @@ impl App {
 
     fn stop(&mut self) {
         self.pipeline = None;
+    }
+
+    /// Start audio monitoring with the selected input, or stop it if running.
+    fn toggle_audio(&mut self) {
+        if self.audio.is_some() {
+            self.audio = None;
+            return;
+        }
+        let name = self.audio_devices.get(self.sel_audio).cloned();
+        match crate::audio::AudioMonitor::start(name.as_deref()) {
+            Ok(m) => {
+                self.audio = Some(m);
+                self.audio_error = None;
+            }
+            Err(e) => self.audio_error = Some(e),
+        }
     }
 
     /// Pick the best mode for `profile` on the current device, select it, and
@@ -373,6 +402,15 @@ impl App {
         }
         // Keep polling/painting while streaming.
         ctx.request_repaint();
+    }
+}
+
+/// Trim long ALSA device names for the dropdown (full name is on hover).
+fn short_audio(name: &str) -> String {
+    if name.chars().count() <= 32 {
+        name.to_string()
+    } else {
+        format!("{}…", name.chars().take(31).collect::<String>())
     }
 }
 
@@ -569,6 +607,45 @@ impl App {
                 }
                 if ui.button("⚙ Settings").clicked() {
                     self.show_settings = !self.show_settings;
+                }
+
+                // Audio monitor: input picker + on/off toggle.
+                let audio_on = self.audio.is_some();
+                let audio_label = self
+                    .audio_devices
+                    .get(self.sel_audio)
+                    .map(|n| short_audio(n))
+                    .unwrap_or_else(|| "— no audio in —".into());
+                let mut audio_changed = false;
+                egui::ComboBox::from_id_salt("audio_in")
+                    .selected_text(audio_label)
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for (i, n) in self.audio_devices.iter().enumerate() {
+                            audio_changed |= ui
+                                .selectable_value(&mut self.sel_audio, i, short_audio(n))
+                                .on_hover_text(n)
+                                .changed();
+                        }
+                    });
+                let btn = if audio_on {
+                    "🔈 Audio ✓"
+                } else {
+                    "🔈 Audio"
+                };
+                if ui
+                    .add_enabled(!self.audio_devices.is_empty(), egui::Button::new(btn))
+                    .clicked()
+                {
+                    self.toggle_audio();
+                }
+                // Re-open the stream on the new device if it was already running.
+                if audio_changed && self.audio.is_some() {
+                    self.audio = None;
+                    self.toggle_audio();
+                }
+                if let Some(e) = &self.audio_error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, format!("audio: {e}"));
                 }
                 ui.separator();
                 if running {

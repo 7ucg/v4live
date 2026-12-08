@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="v4live" width="760">
+</p>
+
 # v4live
 
 Zero-latency live viewer for USB UVC/V4L2 capture cards (e.g. Guermok 4K60 HDMI).
@@ -15,7 +19,14 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
   plus **BGR3/RGB3** packed 24-bit as fallback.
 - MMAP streaming with minimal buffer depth and a **latest-frame-wins** single
   slot between every stage — old frames are dropped, never queued.
-- Separate threads: capture / decode / GUI. GPU texture upload via wgpu.
+- Separate threads: capture, a **multi-threaded decode pool** (one worker per
+  core, capped) with newest-wins ordering, and the GUI. GPU texture upload via wgpu.
+- **Auto mode**: one-click best-mode pick per profile (Competitive 1080p@max /
+  Balanced 1440p@max / Quality 4K60), optionally auto-starting on source
+  detection. Fullscreen toggle (F11).
+- **Audio monitor**: an HDMI card exposes its embedded audio as a *separate*
+  USB-audio (ALSA) input — v4live can capture that input and play it to your
+  default output with low latency (pick the input + toggle it in the top bar).
 - Live **end-to-end latency (ms)** and **actual FPS** (capture + display).
 - **Hotplug**: plug/unplug is detected live (1 Hz /dev poll) and the device
   list refreshes itself.
@@ -36,6 +47,7 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 | `src/decode.rs`   | YUYV / NV12 / MJPEG → RGBA (with unit tests)                 |
 | `src/frame.rs`    | Frame types + `LatestSlot` (single-slot, latest-wins)       |
 | `src/hotplug.rs`  | Polling hotplug watcher                                      |
+| `src/audio.rs`    | Optional audio monitor (cpal: capture input → play output)  |
 | `src/ui.rs`       | egui app: dropdowns, preview, stats                         |
 
 ## Install
