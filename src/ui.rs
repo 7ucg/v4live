@@ -6,6 +6,8 @@
 //! window, each curve selectable.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::capture::{Pipeline, StreamConfig};
 use crate::enumerate::{self, DeviceInfo};
 use crate::hotplug::HotplugWatcher;
+use crate::recorder::RecStats;
 
 /// Hard cap on history length regardless of window, so memory stays bounded
 /// even at high FPS.
@@ -109,6 +112,78 @@ fn default_volume() -> f32 {
     1.0
 }
 
+/// Default folder for screenshots and recordings: `~/Videos/v4live`.
+fn default_output_dir() -> String {
+    std::env::var_os("HOME")
+        .map(|h| {
+            PathBuf::from(h)
+                .join("Videos/v4live")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| "v4live".into())
+}
+
+/// Milliseconds since the Unix epoch — unique, sortable filename stamp.
+fn epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Encode an RGBA8 frame to a PNG file.
+fn write_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> std::io::Result<()> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut enc = png::Encoder::new(file, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let to_io = |e: png::EncodingError| std::io::Error::other(e.to_string());
+    let mut writer = enc.write_header().map_err(to_io)?;
+    writer.write_image_data(rgba).map_err(to_io)?;
+    Ok(())
+}
+
+/// Load system Unicode fallback fonts (Noto / DejaVu) so non-Latin text and a
+/// wider symbol range render instead of showing tofu boxes. egui's built-in
+/// fonts cover Latin + the UI glyphs we use; these extend coverage where the
+/// files exist. Plain `.ttf` only — variable `.ttc` collections can panic the
+/// font parser, so they're skipped.
+fn install_fonts(ctx: &egui::Context) {
+    const CANDIDATES: [&str; 8] = [
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/gdouros-symbola/Symbola.ttf",
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    let mut added = Vec::new();
+    for path in CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            fonts
+                .font_data
+                .insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+            added.push(name);
+        }
+    }
+    if added.is_empty() {
+        return; // keep egui defaults
+    }
+    // Append as fallbacks after the default fonts (built-ins win for shared
+    // glyphs; these fill the gaps).
+    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        if let Some(v) = fonts.families.get_mut(&fam) {
+            v.extend(added.iter().cloned());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 /// Everything persisted between runs: view settings, the current selection
 /// (by value, so it survives re-enumeration) and the audio input + volume.
 #[derive(Serialize, Deserialize)]
@@ -131,6 +206,9 @@ struct Config {
     fps_num: Option<u32>,
     #[serde(default)]
     fps_den: Option<u32>,
+    /// Folder for screenshots and recordings.
+    #[serde(default = "default_output_dir")]
+    output_dir: String,
 }
 
 fn config_path() -> Option<std::path::PathBuf> {
@@ -239,6 +317,17 @@ pub struct App {
     /// Serialized config last written, to persist only on actual change.
     last_cfg_json: String,
 
+    /// Folder for screenshots + recordings, and the edit buffer for it.
+    output_dir: String,
+    /// Newest decoded frame (RGBA + dims), kept for the screenshot button.
+    last_frame: Option<(Vec<u8>, u32, u32)>,
+    /// Recording: shared stats while active, start instant, and target path.
+    rec_stats: Option<Arc<RecStats>>,
+    rec_started: Option<Instant>,
+    rec_path: Option<PathBuf>,
+    /// Transient confirmation message (e.g. "saved …") and when it was set.
+    toast: Option<(String, Instant)>,
+
     settings: Settings,
     show_settings: bool,
     /// Last fullscreen state we pushed to the viewport, so we only send a
@@ -251,7 +340,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
         let devices = enumerate::enumerate();
         let audio_devices = crate::audio::input_devices();
         let cfg = load_config();
@@ -267,6 +357,11 @@ impl App {
             .unwrap_or(0);
         let settings = cfg.as_ref().map(|c| c.settings.clone()).unwrap_or_default();
         let volume = crate::audio::Volume::new(cfg.as_ref().map(|c| c.volume).unwrap_or(1.0));
+        let output_dir = cfg
+            .as_ref()
+            .map(|c| c.output_dir.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_output_dir);
 
         App {
             devices,
@@ -286,6 +381,12 @@ impl App {
             update_check: None,
             update_status: None,
             last_cfg_json: String::new(),
+            output_dir,
+            last_frame: None,
+            rec_stats: None,
+            rec_started: None,
+            rec_path: None,
+            toast: None,
             sel_dev,
             sel_fmt,
             sel_size,
@@ -323,6 +424,7 @@ impl App {
             height: size.map(|s| s.height),
             fps_num: iv.map(|(n, _)| *n),
             fps_den: iv.map(|(_, d)| *d),
+            output_dir: self.output_dir.clone(),
         }
     }
 
@@ -408,7 +510,11 @@ impl App {
     }
 
     fn start(&mut self) {
+        // Dropping the old pipeline flushes any active recording to disk.
         self.pipeline = None; // stop any running pipeline first
+        self.rec_stats = None;
+        self.rec_started = None;
+        self.rec_path = None;
         if let Some(cfg) = self.build_config() {
             self.pipeline = Some(Pipeline::start(cfg));
             self.latency_ms = 0.0;
@@ -429,7 +535,85 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.stop_recording();
         self.pipeline = None;
+    }
+
+    /// Transient confirmation shown in the status bar for a few seconds.
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// Save the current frame as a timestamped PNG in the output folder.
+    fn save_screenshot(&mut self) {
+        let Some((rgba, w, h)) = self.last_frame.clone() else {
+            self.set_toast("No frame to capture yet");
+            return;
+        };
+        let dir = PathBuf::from(&self.output_dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.note_error(format!("screenshot: create dir: {e}"));
+            return;
+        }
+        let path = dir.join(format!("v4live-{}.png", epoch_ms()));
+        match write_png(&path, &rgba, w, h) {
+            Ok(()) => self.set_toast(format!("📸 Saved {}", path.display())),
+            Err(e) => self.note_error(format!("screenshot: {e}")),
+        }
+    }
+
+    /// Begin recording the running MJPEG stream to a timestamped AVI.
+    fn start_recording(&mut self) {
+        if self.rec_stats.is_some() {
+            return;
+        }
+        let Some(pipe) = &self.pipeline else {
+            return;
+        };
+        let (fourcc, w, h, fps) = {
+            let s = pipe.status.lock().unwrap();
+            match &s.actual {
+                Some(a) => (
+                    a.fourcc,
+                    a.width,
+                    a.height,
+                    if a.fps > 0.0 { a.fps } else { s.capture_fps },
+                ),
+                None => return,
+            }
+        };
+        if &fourcc != b"MJPG" {
+            self.note_error(
+                "recording needs MJPEG (lossless copy, no re-encode) — switch Format to MJPG"
+                    .into(),
+            );
+            return;
+        }
+        let dir = PathBuf::from(&self.output_dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.note_error(format!("recording: create dir: {e}"));
+            return;
+        }
+        let path = dir.join(format!("v4live-{}.avi", epoch_ms()));
+        let fps = if fps > 0.0 { fps } else { 60.0 };
+        self.rec_stats = Some(pipe.start_recording(path.clone(), w, h, fps));
+        self.rec_started = Some(Instant::now());
+        self.rec_path = Some(path);
+    }
+
+    /// Stop recording: flushes the AVI index and closes the file.
+    fn stop_recording(&mut self) {
+        if self.rec_stats.is_none() {
+            return;
+        }
+        if let Some(pipe) = &self.pipeline {
+            pipe.stop_recording();
+        }
+        if let Some(p) = self.rec_path.take() {
+            self.set_toast(format!("⏹ Recording saved {}", p.display()));
+        }
+        self.rec_stats = None;
+        self.rec_started = None;
     }
 
     /// Append one timestamped line to the persistent log file (if we have one).
@@ -635,6 +819,8 @@ impl App {
                     self.tex_dims = dims;
                 }
             }
+            // Keep the latest RGBA for the screenshot button.
+            self.last_frame = Some((frame.rgba, frame.width, frame.height));
 
             // Record a stats sample and trim the rolling history by time + cap.
             let t = now.duration_since(self.start_time).as_secs_f32();
@@ -917,6 +1103,45 @@ impl App {
                     self.show_settings = !self.show_settings;
                 }
 
+                // Screenshot: save the current frame as PNG.
+                if ui
+                    .add_enabled(
+                        self.last_frame.is_some(),
+                        egui::Button::new("📸 Screenshot"),
+                    )
+                    .on_hover_text(format!("Save a PNG to {}", self.output_dir))
+                    .clicked()
+                {
+                    self.save_screenshot();
+                }
+
+                // Record: MJPEG → AVI (lossless copy). Only for an MJPEG stream.
+                let actual_mjpg = self
+                    .pipeline
+                    .as_ref()
+                    .map(|p| p.status.lock().unwrap().actual.as_ref().map(|a| a.fourcc))
+                    == Some(Some(*b"MJPG"));
+                if self.rec_stats.is_some() {
+                    let rec_red = egui::Color32::from_rgb(0xc6, 0x28, 0x28);
+                    if ui
+                        .add(egui::Button::new("⏹ Stop Rec").fill(rec_red))
+                        .on_hover_text("Stop recording and finalize the file")
+                        .clicked()
+                    {
+                        self.stop_recording();
+                    }
+                } else if ui
+                    .add_enabled(running && actual_mjpg, egui::Button::new("⏺ Record"))
+                    .on_hover_text(if actual_mjpg {
+                        "Record the live MJPEG stream to an AVI (lossless copy)"
+                    } else {
+                        "Recording needs an MJPEG stream (switch Format to MJPG)"
+                    })
+                    .clicked()
+                {
+                    self.start_recording();
+                }
+
                 // Audio monitor: input picker + on/off toggle.
                 let audio_on = self.audio.is_some();
                 let audio_label = self
@@ -992,6 +1217,39 @@ impl App {
                 }
                 if let Some(m) = &self.detect_status {
                     ui.weak(m);
+                }
+
+                // Recording indicator: blinking ● REC, elapsed, dropped count.
+                if let (Some(stats), Some(since)) = (&self.rec_stats, self.rec_started) {
+                    let secs = since.elapsed().as_secs();
+                    let frames = stats.frames.load(std::sync::atomic::Ordering::Relaxed);
+                    let dropped = stats.dropped.load(std::sync::atomic::Ordering::Relaxed);
+                    let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
+                    let blink = (since.elapsed().as_millis() / 500) % 2 == 0;
+                    let dot = if blink { "●" } else { "○" };
+                    let mut txt = format!(
+                        "{dot} REC {:02}:{:02}  {} f  {:.0} MB",
+                        secs / 60,
+                        secs % 60,
+                        frames,
+                        bytes as f64 / 1_000_000.0,
+                    );
+                    if dropped > 0 {
+                        txt.push_str(&format!("  (dropped {dropped})"));
+                    }
+                    ui.colored_label(egui::Color32::from_rgb(0xff, 0x52, 0x52), txt);
+                    if let Some(err) = stats.error.lock().unwrap().clone() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, format!("rec: {err}"));
+                    }
+                }
+
+                // Transient toast (screenshot / recording-saved confirmation).
+                if let Some((msg, at)) = &self.toast {
+                    if at.elapsed() < Duration::from_secs(5) {
+                        ui.colored_label(egui::Color32::LIGHT_BLUE, msg);
+                    } else {
+                        self.toast = None;
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -1069,6 +1327,13 @@ impl App {
                 ui.checkbox(&mut s.log_drops, "Log dropped frames to the log file");
 
                 // `s` is no longer used below, so we can touch self again.
+                ui.separator();
+                ui.strong("Files");
+                ui.label("Save folder (screenshots + recordings):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.output_dir).desired_width(f32::INFINITY),
+                );
+                ui.weak("📸 Screenshot = PNG · ⏺ Record = MJPEG→AVI (lossless copy).");
                 ui.separator();
                 ui.strong("About");
                 ui.label(format!(

@@ -7,6 +7,7 @@ mod decode;
 mod enumerate;
 mod frame;
 mod hotplug;
+mod recorder;
 mod ui;
 mod update;
 

@@ -30,8 +30,14 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
   USB-audio (ALSA) input. v4live auto-picks the card's own audio input (not the
   generic default) and can start it together with video; capture it and play to
   your default output with low latency, with a live **volume** slider.
+- **Screenshot + recording**: 📸 saves the current frame as a PNG; ⏺ records
+  the live MJPEG stream straight to an AVI (Motion-JPEG, a lossless *copy* — no
+  re-encode, no ffmpeg) with a bounded, drop-on-backpressure writer so capture
+  never stalls. Both land in a configurable folder (default `~/Videos/v4live`).
+- **Unicode / fonts**: loads system Noto/DejaVu fallback fonts when present, so
+  non-Latin text and a wider symbol range render instead of tofu boxes.
 - **Persisted config**: settings, the selected device/format/resolution/FPS
-  (MJPEG by default), the audio input and volume are saved to
+  (MJPEG by default), the audio input, volume and the save folder are saved to
   `$XDG_CONFIG_HOME/v4live/config.json` and restored next launch.
 - Live **end-to-end latency (ms)** and **actual FPS** (capture + display).
 - **Hotplug**: plug/unplug is detected live (1 Hz /dev poll) and the device
@@ -55,7 +61,8 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 | `src/hotplug.rs`  | Polling hotplug watcher                                      |
 | `src/audio.rs`    | Optional audio monitor (cpal: capture input → play output)  |
 | `src/autodetect.rs`| Source auto-detect by measuring real capture rate per mode |
-| `src/ui.rs`       | egui app: dropdowns, preview, stats                         |
+| `src/recorder.rs` | Motion-JPEG AVI writer (copy-only) + recording stats        |
+| `src/ui.rs`       | egui app: dropdowns, preview, stats, screenshot, recording  |
 
 ## Install
 

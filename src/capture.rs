@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,6 +20,15 @@ use v4l::{Device, Format, FourCC};
 
 use crate::decode;
 use crate::frame::{DecodedFrame, LatestSlot, RawFrame};
+use crate::recorder::RecStats;
+
+/// Recording tap: the capture thread forwards raw (JPEG) frames here while a
+/// recording is active. Bounded so a slow disk drops frames instead of stalling
+/// capture; drops are counted.
+struct RecSink {
+    tx: SyncSender<Vec<u8>>,
+    stats: Arc<RecStats>,
+}
 
 /// Minimal MMAP buffer depth. Low depth = low latency; 3 is a good floor that
 /// stays reliable across UVC drivers (some stall at 2) while holding one fewer
@@ -68,6 +78,7 @@ pub struct Pipeline {
     raw_slot: Arc<LatestSlot<RawFrame>>,
     pub decoded_slot: Arc<LatestSlot<DecodedFrame>>,
     pub status: Arc<Mutex<Status>>,
+    rec: Arc<Mutex<Option<RecSink>>>,
 }
 
 impl Pipeline {
@@ -76,15 +87,17 @@ impl Pipeline {
         let raw_slot = LatestSlot::<RawFrame>::new();
         let decoded_slot = LatestSlot::<DecodedFrame>::new();
         let status = Arc::new(Mutex::new(Status::default()));
+        let rec: Arc<Mutex<Option<RecSink>>> = Arc::new(Mutex::new(None));
         // Newest sequence published to the decoded slot, so a slower out-of-order
         // worker result is discarded instead of replacing a fresher frame.
         let published = Arc::new(AtomicU64::new(0));
 
         let capture_thread = {
-            let (stop, raw_slot, status) = (stop.clone(), raw_slot.clone(), status.clone());
+            let (stop, raw_slot, status, rec) =
+                (stop.clone(), raw_slot.clone(), status.clone(), rec.clone());
             std::thread::Builder::new()
                 .name("capture".into())
-                .spawn(move || capture_loop(cfg, stop, raw_slot, status))
+                .spawn(move || capture_loop(cfg, stop, raw_slot, status, rec))
                 .expect("spawn capture thread")
         };
 
@@ -118,7 +131,39 @@ impl Pipeline {
             raw_slot,
             decoded_slot,
             status,
+            rec,
         }
+    }
+
+    /// Begin writing captured frames to `path` as a Motion-JPEG AVI. Returns
+    /// the shared stats to watch. Only meaningful for an MJPEG stream (the
+    /// caller gates this); the writer thread ends when recording stops.
+    pub fn start_recording(
+        &self,
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        fps: f32,
+    ) -> Arc<RecStats> {
+        let stats = Arc::new(RecStats::default());
+        // Depth ~1s at 240fps; full => drop (counted), never stall capture.
+        let (tx, rx) = sync_channel::<Vec<u8>>(256);
+        let writer_stats = stats.clone();
+        std::thread::Builder::new()
+            .name("record".into())
+            .spawn(move || crate::recorder::record(path, width, height, fps, rx, writer_stats))
+            .expect("spawn record thread");
+        *self.rec.lock().unwrap() = Some(RecSink {
+            tx,
+            stats: stats.clone(),
+        });
+        stats
+    }
+
+    /// Stop recording: drop the sender so the writer flushes the index and
+    /// closes the file.
+    pub fn stop_recording(&self) {
+        *self.rec.lock().unwrap() = None;
     }
 }
 
@@ -142,6 +187,7 @@ fn capture_loop(
     stop: Arc<AtomicBool>,
     raw_slot: Arc<LatestSlot<RawFrame>>,
     status: Arc<Mutex<Status>>,
+    rec: Arc<Mutex<Option<RecSink>>>,
 ) {
     let dev = match Device::with_path(&cfg.path) {
         Ok(d) => d,
@@ -203,8 +249,21 @@ fn capture_loop(
                 let now = Instant::now();
                 let used = (meta.bytesused as usize).min(data.len());
                 seq += 1;
+                let bytes = data[..used].to_vec();
+
+                // Recording tap (JPEG copy); drop on back-pressure, never stall.
+                if let Some(sink) = rec.lock().unwrap().as_ref() {
+                    match sink.tx.try_send(bytes.clone()) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            sink.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(TrySendError::Disconnected(_)) => {}
+                    }
+                }
+
                 let frame = RawFrame {
-                    data: data[..used].to_vec(),
+                    data: bytes,
                     fourcc,
                     width,
                     height,
