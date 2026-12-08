@@ -253,12 +253,14 @@ impl App {
             self.latency_ms = 0.0;
             self.display_fps = 0.0;
             self.last_present = None;
-            // Auto-follow with audio on the capture card's own input.
-            if self.settings.auto_audio && self.audio.is_none() && !self.audio_devices.is_empty() {
+            // Auto-follow with audio — only on a positive match of the capture
+            // card's own input, never a generic/unknown device (don't open an
+            // unrelated microphone).
+            if self.settings.auto_audio && self.audio.is_none() {
                 if let Some(i) = crate::audio::preferred_input(&self.audio_devices) {
                     self.sel_audio = i;
+                    self.toggle_audio();
                 }
-                self.toggle_audio();
             }
         }
     }
