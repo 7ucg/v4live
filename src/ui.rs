@@ -77,6 +77,7 @@ struct Settings {
     auto_audio: bool,
     log_drops: bool,
     record_audio: bool,
+    auto_restart: bool,
     profile: Profile,
 }
 
@@ -95,6 +96,7 @@ impl Default for Settings {
             auto_audio: true,
             log_drops: true,
             record_audio: true,
+            auto_restart: true,
             profile: Profile::Balanced,
         }
     }
@@ -302,6 +304,20 @@ pub struct App {
     audio_name: Option<String>,
     audio_error: Option<String>,
     volume: crate::audio::Volume,
+    /// Live input peak level (shared with the active input stream) + its decayed
+    /// display value for the VU meter.
+    audio_level: crate::audio::Level,
+    audio_level_disp: f32,
+    /// Volume to restore on unmute (set when muting).
+    vol_before_mute: f32,
+
+    /// Freeze the preview on the last frame (capture keeps running).
+    frozen: bool,
+
+    /// Auto-restart bookkeeping: when we last retried a failed capture and how
+    /// many times in a row, to recover from transient USB errors without spin.
+    last_restart: Option<Instant>,
+    restart_count: u32,
 
     /// Running source-detection job (measures modes on a background thread).
     detecting: Option<JoinHandle<Option<crate::autodetect::Detected>>>,
@@ -391,6 +407,12 @@ impl App {
             audio_devices,
             audio_error: None,
             volume,
+            audio_level: crate::audio::Level::new(),
+            audio_level_disp: 0.0,
+            vol_before_mute: 1.0,
+            frozen: false,
+            last_restart: None,
+            restart_count: 0,
             detecting: None,
             detect_status: None,
             errors: VecDeque::new(),
@@ -566,6 +588,7 @@ impl App {
             self.last_present = None;
             self.drop_logged = 0;
             self.drop_log_at = Instant::now();
+            self.frozen = false;
             // Auto-follow with audio: honor an explicit choice; auto-pick the
             // card's input only when nothing was chosen (resolve_audio), and
             // start only if there is a selection — never the OS default mic, and
@@ -661,15 +684,17 @@ impl App {
                 .and_then(|i| self.audio_devices.get(i))
                 .cloned()
             {
-                Some(name) => match crate::audio::start_record(Some(&name), tx.clone()) {
-                    Ok((stream, spec)) => {
-                        self.rec_audio_stream = Some(stream);
-                        audio_spec = Some(spec);
+                Some(name) => {
+                    match crate::audio::start_record(Some(&name), tx.clone(), &self.audio_level) {
+                        Ok((stream, spec)) => {
+                            self.rec_audio_stream = Some(stream);
+                            audio_spec = Some(spec);
+                        }
+                        Err(e) => {
+                            self.note_error(format!("recording audio: {e} — recording video only"))
+                        }
                     }
-                    Err(e) => {
-                        self.note_error(format!("recording audio: {e} — recording video only"))
-                    }
-                },
+                }
                 None => self
                     .note_error("recording audio: no input selected — recording video only".into()),
             }
@@ -806,12 +831,27 @@ impl App {
             self.audio_error = Some("no audio input selected".into());
             return;
         };
-        match crate::audio::AudioMonitor::start(Some(&name), &self.volume) {
+        match crate::audio::AudioMonitor::start(Some(&name), &self.volume, &self.audio_level) {
             Ok(m) => {
                 self.audio = Some(m);
                 self.audio_error = None;
             }
             Err(e) => self.audio_error = Some(e),
+        }
+    }
+
+    /// Toggle mute: remember the volume and drop to 0, or restore it.
+    fn toggle_mute(&mut self) {
+        let v = self.volume.get();
+        if v > 0.0 {
+            self.vol_before_mute = v;
+            self.volume.set(0.0);
+        } else {
+            self.volume.set(if self.vol_before_mute > 0.0 {
+                self.vol_before_mute
+            } else {
+                1.0
+            });
         }
     }
 
@@ -884,12 +924,59 @@ impl App {
         self.start_detect();
     }
 
+    /// Recover from a transient capture error (e.g. a USB hiccup): if the
+    /// running pipeline reported an error and the device is still present,
+    /// restart it, backing off 2 s between tries and giving up after 5 in a row
+    /// (reset once a good frame arrives).
+    fn maybe_auto_restart(&mut self) {
+        if !self.settings.auto_restart || self.restart_count >= 5 {
+            return;
+        }
+        let errored = self
+            .pipeline
+            .as_ref()
+            .map(|p| p.status.lock().unwrap().error.is_some())
+            .unwrap_or(false);
+        if !errored {
+            return;
+        }
+        let present = self
+            .devices
+            .get(self.sel_dev)
+            .map(|d| !d.formats.is_empty())
+            .unwrap_or(false);
+        if !present {
+            return;
+        }
+        let due = self
+            .last_restart
+            .map(|t| t.elapsed() >= Duration::from_secs(2))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.last_restart = Some(Instant::now());
+        self.restart_count += 1;
+        self.note_error(format!(
+            "capture error — auto-restart attempt {}/5",
+            self.restart_count
+        ));
+        self.start();
+    }
+
     /// Pull the newest decoded frame (if any) and upload it to the GPU texture.
     fn pump_frame(&mut self, ctx: &egui::Context) {
         let Some(pipeline) = &self.pipeline else {
             return;
         };
+        // Frozen: keep the last frame on screen, capture keeps running.
+        if self.frozen {
+            ctx.request_repaint();
+            return;
+        }
         if let Some(frame) = pipeline.decoded_slot.try_take() {
+            // A good frame means capture is healthy — reset restart backoff.
+            self.restart_count = 0;
             let now = Instant::now();
             let lat = now.duration_since(frame.captured).as_secs_f32() * 1000.0;
             self.latency_ms = ewma(self.latency_ms, lat);
@@ -993,7 +1080,7 @@ impl eframe::App for App {
         }
 
         // Keyboard shortcuts (ignored while typing in a text field):
-        // Space = Start/Stop, S = Screenshot, R = Record toggle.
+        // Space = Start/Stop, S = Screenshot, R = Record, P = Freeze, M = Mute.
         if ctx.memory(|m| m.focused().is_none()) {
             if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                 if self.pipeline.is_some() {
@@ -1012,15 +1099,29 @@ impl eframe::App for App {
                     self.start_recording();
                 }
             }
+            if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+                self.frozen = !self.frozen;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+                self.toggle_mute();
+            }
         }
 
         self.poll_detect();
         self.poll_update();
         self.collect_errors();
         self.maybe_auto_start();
+        self.maybe_auto_restart();
         if self.detecting.is_some() || self.update_check.is_some() {
             ctx.request_repaint(); // keep polling background jobs
         }
+        // VU meter: follow the live peak, decay smoothly; zero when idle.
+        let lv = if self.audio.is_some() || self.rec_audio_stream.is_some() {
+            self.audio_level.get()
+        } else {
+            0.0
+        };
+        self.audio_level_disp = lv.max(self.audio_level_disp * 0.85);
         self.pump_frame(&ctx);
 
         self.settings_window(&ctx);
@@ -1263,6 +1364,16 @@ impl App {
                     self.start_recording();
                 }
 
+                // Freeze: hold the last frame (capture keeps running).
+                let freeze_txt = if self.frozen { "▶ Live" } else { "⏸ Freeze" };
+                if ui
+                    .add_enabled(running, egui::Button::new(freeze_txt))
+                    .on_hover_text("Freeze/resume the preview (P)")
+                    .clicked()
+                {
+                    self.frozen = !self.frozen;
+                }
+
                 // Audio monitor: input picker + on/off toggle.
                 let audio_on = self.audio.is_some();
                 let audio_label = self
@@ -1297,6 +1408,15 @@ impl App {
                 {
                     self.toggle_audio();
                 }
+                // Mute toggle (M).
+                let muted = self.volume.get() <= 0.0;
+                if ui
+                    .button(if muted { "🔇" } else { "🔉" })
+                    .on_hover_text("Mute/unmute monitor (M)")
+                    .clicked()
+                {
+                    self.toggle_mute();
+                }
                 // Volume: live gain, applied to the running monitor immediately.
                 let mut vol = self.volume.get();
                 if ui
@@ -1309,6 +1429,25 @@ impl App {
                     .changed()
                 {
                     self.volume.set(vol);
+                }
+                // VU meter: live input peak (green→red), active while monitoring
+                // or recording — confirms the card's audio is actually arriving.
+                if self.audio.is_some() || self.rec_audio_stream.is_some() {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(70.0, 12.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, 2.0, egui::Color32::from_gray(30));
+                    let lv = self.audio_level_disp.clamp(0.0, 1.0);
+                    let col = if lv > 0.9 {
+                        egui::Color32::from_rgb(0xe5, 0x3e, 0x3e)
+                    } else {
+                        egui::Color32::from_rgb(0x66, 0xbb, 0x6a)
+                    };
+                    let fill = egui::Rect::from_min_size(
+                        rect.min,
+                        egui::vec2(rect.width() * lv, rect.height()),
+                    );
+                    p.rect_filled(fill, 2.0, col);
                 }
                 // Re-open the stream on the new device if it was already running.
                 if audio_changed && self.audio.is_some() {
@@ -1339,6 +1478,9 @@ impl App {
                     ui.colored_label(egui::Color32::LIGHT_YELLOW, "⏳ calibrating …");
                 } else {
                     ui.weak("stopped");
+                }
+                if self.frozen && running {
+                    ui.colored_label(egui::Color32::from_rgb(0x4f, 0xc3, 0xf7), "⏸ FROZEN");
                 }
                 if let Some(m) = &self.detect_status {
                     ui.weak(m);
@@ -1405,6 +1547,10 @@ impl App {
                 ui.checkbox(
                     &mut s.auto_audio,
                     "Auto-start audio on the capture card's input",
+                );
+                ui.checkbox(
+                    &mut s.auto_restart,
+                    "Auto-restart capture on a transient error",
                 );
                 ui.label("Profile:");
                 ui.radio_value(&mut s.profile, Profile::Competitive, "Competitive");
@@ -1474,7 +1620,7 @@ impl App {
                 );
                 ui.weak(
                     "📸 Screenshot = PNG · ⏺ Record = MJPEG→AVI (lossless copy) + PCM audio.\n\
-                     Shortcuts: Space Start/Stop · S Screenshot · R Record.",
+                     Shortcuts: Space Start/Stop · S Screenshot · R Record · P Freeze · M Mute.",
                 );
                 ui.separator();
                 ui.strong("About");

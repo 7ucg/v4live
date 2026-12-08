@@ -29,7 +29,10 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 - **Audio monitor**: an HDMI card exposes its embedded audio as a *separate*
   USB-audio (ALSA) input. v4live auto-picks the card's own audio input (not the
   generic default) and can start it together with video; capture it and play to
-  your default output with low latency, with a live **volume** slider.
+  your default output with low latency, with a live **volume** slider, **mute**,
+  and a **VU meter** that confirms audio is actually arriving.
+- **Freeze** the preview on the last frame (capture keeps running), and optional
+  **auto-restart** that recovers capture from a transient USB error.
 - **Screenshot + recording**: 📸 saves the current frame as a PNG; ⏺ records
   the live MJPEG stream straight to an AVI (Motion-JPEG, a lossless *copy* — no
   re-encode, no ffmpeg) **with the card's audio muxed in** as a 16-bit PCM

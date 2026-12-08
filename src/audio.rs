@@ -35,6 +35,39 @@ impl Volume {
     }
 }
 
+/// Shared input peak level (0..1), written by the active input callback
+/// (monitor or recorder) and read by the UI meter. Survives restarts.
+#[derive(Clone, Default)]
+pub struct Level(Arc<AtomicU32>);
+
+impl Level {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+    pub fn set(&self, v: f32) {
+        self.0.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Peak absolute amplitude of a sample buffer, as f32 in 0..1.
+fn peak<T>(data: &[T]) -> f32
+where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    let mut pk = 0.0f32;
+    for &s in data {
+        let v = f32::from_sample(s).abs();
+        if v > pk {
+            pk = v;
+        }
+    }
+    pk
+}
+
 /// Names of the available audio input devices (for the UI dropdown).
 pub fn input_devices() -> Vec<String> {
     let host = cpal::default_host();
@@ -101,7 +134,11 @@ pub struct AudioMonitor {
 impl AudioMonitor {
     /// Start monitoring the given input device (by name; `None` = default) to
     /// the default output, scaled by the shared `volume`.
-    pub fn start(device_name: Option<&str>, volume: &Volume) -> Result<AudioMonitor, String> {
+    pub fn start(
+        device_name: Option<&str>,
+        volume: &Volume,
+        level: &Level,
+    ) -> Result<AudioMonitor, String> {
         let host = cpal::default_host();
         let input = match device_name {
             Some(name) => host
@@ -135,6 +172,7 @@ impl AudioMonitor {
         // Input: resample (nearest) + channel-map into the ring.
         let ratio = in_rate / out_rate; // input frames consumed per output frame
         let ring_in = ring.clone();
+        let lvl = level.clone();
         let in_stream = {
             let cfg = in_cfg.config();
             macro_rules! build_in {
@@ -147,6 +185,7 @@ impl AudioMonitor {
                             if frames == 0 {
                                 return;
                             }
+                            lvl.set(peak(data));
                             let mut ring = ring_in.lock().unwrap();
                             while (pos as usize) < frames {
                                 let base = (pos as usize) * in_ch;
@@ -222,6 +261,7 @@ impl AudioMonitor {
 pub fn start_record(
     device_name: Option<&str>,
     tx: SyncSender<RecMsg>,
+    level: &Level,
 ) -> Result<(cpal::Stream, AudioSpec), String> {
     let host = cpal::default_host();
     let input = match device_name {
@@ -241,11 +281,13 @@ pub fn start_record(
     };
     let config = cfg.config();
 
+    let lvl = level.clone();
     macro_rules! build {
         ($t:ty) => {{
             input.build_input_stream(
                 &config,
                 move |data: &[$t], _: &_| {
+                    lvl.set(peak(data));
                     let mut buf = Vec::with_capacity(data.len());
                     for &s in data {
                         buf.push(i16::from_sample(s));
