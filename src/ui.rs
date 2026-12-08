@@ -1,7 +1,11 @@
 //! egui/eframe GUI (wgpu backend). Dropdowns for device/format/size/FPS,
 //! live preview via a GPU texture, and an overlay showing measured end-to-end
 //! latency and actual FPS. Hotplug changes re-enumerate automatically.
+//! A settings window toggles the scaling filter, the stats graph and the info
+//! panel; the graph plots capture FPS, display FPS and latency over a rolling
+//! window, each curve selectable.
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use eframe::egui;
@@ -9,6 +13,58 @@ use eframe::egui;
 use crate::capture::{Pipeline, StreamConfig};
 use crate::enumerate::{self, DeviceInfo};
 use crate::hotplug::HotplugWatcher;
+
+/// Hard cap on history length regardless of window, so memory stays bounded
+/// even at high FPS.
+const MAX_SAMPLES: usize = 6000;
+
+/// One point of measured stats, timestamped from app start.
+struct Sample {
+    t: f32,
+    cap_fps: f32,
+    disp_fps: f32,
+    latency: f32,
+}
+
+/// User-tweakable view options (the settings window).
+struct Settings {
+    nearest: bool,
+    show_graph: bool,
+    show_info: bool,
+    window_secs: f32,
+    show_cap: bool,
+    show_disp: bool,
+    show_lat: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            nearest: false,
+            show_graph: true,
+            show_info: true,
+            window_secs: 15.0,
+            show_cap: true,
+            show_disp: true,
+            show_lat: true,
+        }
+    }
+}
+
+impl Settings {
+    fn tex_options(&self) -> egui::TextureOptions {
+        if self.nearest {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        }
+    }
+}
+
+// Curve colors, shared by graph and legend.
+const COL_CAP: egui::Color32 = egui::Color32::from_rgb(0x4f, 0xc3, 0xf7); // blue
+const COL_DISP: egui::Color32 = egui::Color32::from_rgb(0x81, 0xc7, 0x84); // green
+const COL_LAT: egui::Color32 = egui::Color32::from_rgb(0xff, 0xb7, 0x4d); // orange
 
 pub struct App {
     devices: Vec<DeviceInfo>,
@@ -27,6 +83,11 @@ pub struct App {
     latency_ms: f32,
     display_fps: f32,
     last_present: Option<Instant>,
+
+    settings: Settings,
+    show_settings: bool,
+    history: VecDeque<Sample>,
+    start_time: Instant,
 }
 
 impl App {
@@ -46,6 +107,10 @@ impl App {
             latency_ms: 0.0,
             display_fps: 0.0,
             last_present: None,
+            settings: Settings::default(),
+            show_settings: false,
+            history: VecDeque::new(),
+            start_time: Instant::now(),
         }
     }
 
@@ -139,6 +204,9 @@ impl App {
             }
             self.last_present = Some(now);
 
+            let cap_fps = pipeline.status.lock().unwrap().capture_fps;
+            let opts = self.settings.tex_options();
+
             let dims = (frame.width, frame.height);
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
@@ -146,13 +214,28 @@ impl App {
             );
             match &mut self.texture {
                 Some(tex) if self.tex_dims == dims => {
-                    tex.set(image, egui::TextureOptions::LINEAR);
+                    tex.set(image, opts);
                 }
                 _ => {
-                    self.texture =
-                        Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+                    self.texture = Some(ctx.load_texture("preview", image, opts));
                     self.tex_dims = dims;
                 }
+            }
+
+            // Record a stats sample and trim the rolling history by time + cap.
+            let t = now.duration_since(self.start_time).as_secs_f32();
+            self.history.push_back(Sample {
+                t,
+                cap_fps,
+                disp_fps: self.display_fps,
+                latency: self.latency_ms,
+            });
+            let cutoff = t - self.settings.window_secs;
+            while self.history.front().is_some_and(|s| s.t < cutoff) {
+                self.history.pop_front();
+            }
+            while self.history.len() > MAX_SAMPLES {
+                self.history.pop_front();
             }
         }
         // Keep polling/painting while streaming.
@@ -181,8 +264,15 @@ impl eframe::App for App {
 
         self.pump_frame(&ctx);
 
+        self.settings_window(&ctx);
+
         self.top_bar(ui);
-        self.side_info(ui);
+        if self.settings.show_info {
+            self.side_info(ui);
+        }
+        if self.settings.show_graph {
+            self.graph_panel(ui);
+        }
         self.preview(ui);
     }
 }
@@ -316,6 +406,9 @@ impl App {
                 if ui.button("⟳ Refresh").clicked() {
                     self.refresh_devices();
                 }
+                if ui.button("⚙ Settings").clicked() {
+                    self.show_settings = !self.show_settings;
+                }
                 ui.separator();
                 if running {
                     let cap_fps = self
@@ -336,6 +429,136 @@ impl App {
             });
             ui.add_space(4.0);
         });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("⚙ Settings")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let s = &mut self.settings;
+                ui.strong("Preview");
+                ui.checkbox(&mut s.nearest, "Nearest-neighbor scaling (sharp pixels)");
+                ui.separator();
+                ui.strong("Panels");
+                ui.checkbox(&mut s.show_info, "Device info panel");
+                ui.checkbox(&mut s.show_graph, "Stats graph");
+                ui.separator();
+                ui.strong("Graph");
+                ui.horizontal(|ui| {
+                    ui.label("Window");
+                    ui.add(egui::Slider::new(&mut s.window_secs, 5.0..=60.0).suffix(" s"));
+                });
+                ui.horizontal(|ui| {
+                    ui.colored_label(COL_CAP, "■");
+                    ui.checkbox(&mut s.show_cap, "Capture FPS");
+                });
+                ui.horizontal(|ui| {
+                    ui.colored_label(COL_DISP, "■");
+                    ui.checkbox(&mut s.show_disp, "Display FPS");
+                });
+                ui.horizontal(|ui| {
+                    ui.colored_label(COL_LAT, "■");
+                    ui.checkbox(&mut s.show_lat, "Latency (ms)");
+                });
+            });
+        self.show_settings = open;
+    }
+
+    fn graph_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("graph")
+            .resizable(false)
+            .exact_size(170.0)
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                let (cap, disp, lat) = self
+                    .history
+                    .back()
+                    .map(|s| (s.cap_fps, s.disp_fps, s.latency))
+                    .unwrap_or((0.0, 0.0, 0.0));
+                ui.horizontal(|ui| {
+                    if self.settings.show_cap {
+                        ui.colored_label(COL_CAP, format!("● capture {cap:.1} fps"));
+                    }
+                    if self.settings.show_disp {
+                        ui.colored_label(COL_DISP, format!("● display {disp:.1} fps"));
+                    }
+                    if self.settings.show_lat {
+                        ui.colored_label(COL_LAT, format!("● latency {lat:.1} ms"));
+                    }
+                });
+                let (resp, painter) =
+                    ui.allocate_painter(ui.available_size(), egui::Sense::hover());
+                self.draw_graph(&painter, resp.rect);
+            });
+    }
+
+    /// Paint the rolling stats graph: FPS on the left scale, latency on its own
+    /// right scale, newest sample at the right edge.
+    fn draw_graph(&self, painter: &egui::Painter, rect: egui::Rect) {
+        painter.rect_filled(rect, 4.0, egui::Color32::from_gray(20));
+        if self.history.len() < 2 {
+            return;
+        }
+        let now_t = self.history.back().unwrap().t;
+        let window = self.settings.window_secs.max(1.0);
+
+        // Axis ranges, rounded up a little and floored to sane minimums.
+        let mut max_fps = 30.0f32;
+        let mut max_lat = 20.0f32;
+        for s in &self.history {
+            if self.settings.show_cap {
+                max_fps = max_fps.max(s.cap_fps);
+            }
+            if self.settings.show_disp {
+                max_fps = max_fps.max(s.disp_fps);
+            }
+            if self.settings.show_lat {
+                max_lat = max_lat.max(s.latency);
+            }
+        }
+        max_fps *= 1.1;
+        max_lat *= 1.1;
+
+        // Horizontal gridlines + left (FPS) labels.
+        let grid = egui::Stroke::new(1.0, egui::Color32::from_gray(45));
+        for i in 0..=4 {
+            let f = i as f32 / 4.0;
+            let y = rect.bottom() - f * rect.height();
+            painter.line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                grid,
+            );
+            painter.text(
+                egui::pos2(rect.left() + 2.0, y),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{:.0}", f * max_fps),
+                egui::FontId::monospace(9.0),
+                egui::Color32::from_gray(130),
+            );
+        }
+
+        let x_of = |t: f32| rect.right() - ((now_t - t) / window) * rect.width();
+        let plot = |enabled: bool, color: egui::Color32, max: f32, get: &dyn Fn(&Sample) -> f32| {
+            if !enabled || max <= 0.0 {
+                return;
+            }
+            let stroke = egui::Stroke::new(1.5, color);
+            let mut prev: Option<egui::Pos2> = None;
+            for s in &self.history {
+                let x = x_of(s.t);
+                let y = rect.bottom() - (get(s) / max).clamp(0.0, 1.0) * rect.height();
+                let p = egui::pos2(x, y);
+                if let Some(pp) = prev {
+                    painter.line_segment([pp, p], stroke);
+                }
+                prev = Some(p);
+            }
+        };
+        plot(self.settings.show_cap, COL_CAP, max_fps, &|s| s.cap_fps);
+        plot(self.settings.show_disp, COL_DISP, max_fps, &|s| s.disp_fps);
+        plot(self.settings.show_lat, COL_LAT, max_lat, &|s| s.latency);
     }
 
     fn side_info(&mut self, ui: &mut egui::Ui) {
