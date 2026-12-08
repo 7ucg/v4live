@@ -32,7 +32,12 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
   your default output with low latency, with a live **volume** slider, **mute**,
   and a **VU meter** that confirms audio is actually arriving.
 - **Freeze** the preview on the last frame (capture keeps running), and optional
-  **auto-restart** that recovers capture from a transient USB error.
+  **auto-restart** that recovers capture from a transient USB error (only ever
+  re-opening the same device, never re-enabling audio you turned off).
+- **Display controls**: fit modes (Fit / Fill / Stretch / 1:1), horizontal and
+  vertical **flip** (free, via UV — for mirrored sources), and a **clean view**
+  (H) that hides every panel for pure fullscreen video, with an on-video
+  REC / FROZEN overlay.
 - **Screenshot + recording**: 📸 saves the current frame as a PNG; ⏺ records
   the live MJPEG stream straight to an AVI (Motion-JPEG, a lossless *copy* — no
   re-encode, no ffmpeg) **with the card's audio muxed in** as a 16-bit PCM

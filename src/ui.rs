@@ -42,6 +42,31 @@ enum Profile {
     Quality,
 }
 
+/// How the preview fits the available area.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+enum FitMode {
+    /// Whole image, keep aspect (letterbox).
+    #[default]
+    Fit,
+    /// Fill the area, keep aspect (crop overflow).
+    Fill,
+    /// Fill the area, ignore aspect.
+    Stretch,
+    /// Native pixels, centered (crop if larger).
+    OneToOne,
+}
+
+impl FitMode {
+    fn label(self) -> &'static str {
+        match self {
+            FitMode::Fit => "Fit",
+            FitMode::Fill => "Fill",
+            FitMode::Stretch => "Stretch",
+            FitMode::OneToOne => "1:1",
+        }
+    }
+}
+
 impl Profile {
     fn label(self) -> &'static str {
         match self {
@@ -78,6 +103,10 @@ struct Settings {
     log_drops: bool,
     record_audio: bool,
     auto_restart: bool,
+    fit: FitMode,
+    flip_h: bool,
+    flip_v: bool,
+    clean_view: bool,
     profile: Profile,
 }
 
@@ -97,6 +126,10 @@ impl Default for Settings {
             log_drops: true,
             record_audio: true,
             auto_restart: true,
+            fit: FitMode::Fit,
+            flip_h: false,
+            flip_v: false,
+            clean_view: false,
             profile: Profile::Balanced,
         }
     }
@@ -318,6 +351,9 @@ pub struct App {
     /// many times in a row, to recover from transient USB errors without spin.
     last_restart: Option<Instant>,
     restart_count: u32,
+    /// Path of the device the running pipeline was started on, so auto-restart
+    /// only ever re-opens that same device (never a different one at the index).
+    running_path: Option<PathBuf>,
 
     /// Running source-detection job (measures modes on a background thread).
     detecting: Option<JoinHandle<Option<crate::autodetect::Detected>>>,
@@ -413,6 +449,7 @@ impl App {
             frozen: false,
             last_restart: None,
             restart_count: 0,
+            running_path: None,
             detecting: None,
             detect_status: None,
             errors: VecDeque::new(),
@@ -574,7 +611,10 @@ impl App {
         })
     }
 
-    fn start(&mut self) {
+    /// (Re)start only the video pipeline on the current selection. Records the
+    /// device path so auto-restart can verify identity. Does not touch audio, so
+    /// a restart never newly enables an input the user didn't ask for.
+    fn restart_pipeline(&mut self) {
         // Dropping the old pipeline flushes any active recording to disk.
         self.rec_audio_stream = None; // stop the audio tap first
         self.pipeline = None; // stop any running pipeline first
@@ -582,6 +622,7 @@ impl App {
         self.rec_started = None;
         self.rec_path = None;
         if let Some(cfg) = self.build_config() {
+            self.running_path = Some(cfg.path.clone());
             self.pipeline = Some(Pipeline::start(cfg));
             self.latency_ms = 0.0;
             self.display_fps = 0.0;
@@ -589,15 +630,21 @@ impl App {
             self.drop_logged = 0;
             self.drop_log_at = Instant::now();
             self.frozen = false;
-            // Auto-follow with audio: honor an explicit choice; auto-pick the
-            // card's input only when nothing was chosen (resolve_audio), and
-            // start only if there is a selection — never the OS default mic, and
-            // never overwrite the user's choice.
-            if self.settings.auto_audio && self.audio.is_none() {
-                self.resolve_audio();
-                if self.sel_audio.is_some() {
-                    self.toggle_audio();
-                }
+        } else {
+            self.running_path = None;
+        }
+    }
+
+    fn start(&mut self) {
+        self.restart_pipeline();
+        // Auto-follow with audio: honor an explicit choice; auto-pick the card's
+        // input only when nothing was chosen (resolve_audio), and start only if
+        // there is a selection — never the OS default mic, never overwrite the
+        // user's choice. Only on an explicit start, never on auto-restart.
+        if self.pipeline.is_some() && self.settings.auto_audio && self.audio.is_none() {
+            self.resolve_audio();
+            if self.sel_audio.is_some() {
+                self.toggle_audio();
             }
         }
     }
@@ -605,6 +652,7 @@ impl App {
     fn stop(&mut self) {
         self.stop_recording();
         self.pipeline = None;
+        self.running_path = None;
     }
 
     /// Transient confirmation shown in the status bar for a few seconds.
@@ -940,12 +988,14 @@ impl App {
         if !errored {
             return;
         }
-        let present = self
-            .devices
-            .get(self.sel_dev)
-            .map(|d| !d.formats.is_empty())
-            .unwrap_or(false);
-        if !present {
+        // Only restart the *same* device that was running (by path) — never a
+        // different camera that happens to sit at this index now.
+        let same_device = self.running_path.as_ref().is_some_and(|p| {
+            self.devices
+                .get(self.sel_dev)
+                .is_some_and(|d| &d.path == p && !d.formats.is_empty())
+        });
+        if !same_device {
             return;
         }
         let due = self
@@ -961,7 +1011,8 @@ impl App {
             "capture error — auto-restart attempt {}/5",
             self.restart_count
         ));
-        self.start();
+        // Video only — don't re-enable audio the user may have turned off.
+        self.restart_pipeline();
     }
 
     /// Pull the newest decoded frame (if any) and upload it to the GPU texture.
@@ -1105,6 +1156,9 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(egui::Key::M)) {
                 self.toggle_mute();
             }
+            if ctx.input(|i| i.key_pressed(egui::Key::H)) {
+                self.settings.clean_view = !self.settings.clean_view;
+            }
         }
 
         self.poll_detect();
@@ -1126,12 +1180,16 @@ impl eframe::App for App {
 
         self.settings_window(&ctx);
 
-        self.top_bar(ui);
-        if self.settings.show_info {
-            self.side_info(ui);
-        }
-        if self.settings.show_graph {
-            self.graph_panel(ui);
+        // Clean view (H): only the video, for fullscreen. REC/FROZEN still show
+        // as an on-video overlay.
+        if !self.settings.clean_view {
+            self.top_bar(ui);
+            if self.settings.show_info {
+                self.side_info(ui);
+            }
+            if self.settings.show_graph {
+                self.graph_panel(ui);
+            }
         }
         self.preview(ui);
 
@@ -1323,6 +1381,13 @@ impl App {
                     .clicked()
                 {
                     self.show_settings = !self.show_settings;
+                }
+                if ui
+                    .button("🖥 Clean")
+                    .on_hover_text("Hide all panels — video only (H to toggle back)")
+                    .clicked()
+                {
+                    self.settings.clean_view = true;
                 }
 
                 // Screenshot: save the current frame as PNG.
@@ -1576,6 +1641,22 @@ impl App {
 
                 ui.strong("Preview");
                 ui.checkbox(&mut s.nearest, "Nearest-neighbor scaling (sharp pixels)");
+                ui.horizontal(|ui| {
+                    ui.label("Fit:");
+                    for m in [
+                        FitMode::Fit,
+                        FitMode::Fill,
+                        FitMode::Stretch,
+                        FitMode::OneToOne,
+                    ] {
+                        ui.selectable_value(&mut s.fit, m, m.label());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.flip_h, "Flip H");
+                    ui.checkbox(&mut s.flip_v, "Flip V");
+                    ui.checkbox(&mut s.clean_view, "Clean view (H)");
+                });
                 ui.separator();
                 ui.strong("Panels");
                 ui.checkbox(&mut s.show_info, "Device info panel");
@@ -1620,7 +1701,7 @@ impl App {
                 );
                 ui.weak(
                     "📸 Screenshot = PNG · ⏺ Record = MJPEG→AVI (lossless copy) + PCM audio.\n\
-                     Shortcuts: Space Start/Stop · S Screenshot · R Record · P Freeze · M Mute.",
+                     Shortcuts: Space Start/Stop · S Screenshot · R Record · P Freeze · M Mute · H Clean.",
                 );
                 ui.separator();
                 ui.strong("About");
@@ -1853,19 +1934,38 @@ impl App {
 
     fn preview(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            let avail = ui.available_size();
+            let area = ui.max_rect();
             if let Some(tex) = &self.texture {
                 let src = egui::vec2(self.tex_dims.0 as f32, self.tex_dims.1 as f32);
                 if src.x > 0.0 && src.y > 0.0 {
-                    let scale = (avail.x / src.x).min(avail.y / src.y);
-                    let draw = src * scale;
-                    let rect = egui::Rect::from_center_size(ui.max_rect().center(), draw);
-                    ui.painter().image(
+                    let avail = area.size();
+                    // Target rect per fit mode (overflow is clipped to the panel).
+                    let draw = match self.settings.fit {
+                        FitMode::Fit => src * (avail.x / src.x).min(avail.y / src.y),
+                        FitMode::Fill => src * (avail.x / src.x).max(avail.y / src.y),
+                        FitMode::Stretch => avail,
+                        FitMode::OneToOne => src,
+                    };
+                    let rect = egui::Rect::from_center_size(area.center(), draw);
+                    // Flip by inverting the UV rectangle (no pixel work).
+                    let (u0, u1) = if self.settings.flip_h {
+                        (1.0, 0.0)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    let (v0, v1) = if self.settings.flip_v {
+                        (1.0, 0.0)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    let painter = ui.painter_at(area); // clip overflow (Fill/1:1)
+                    painter.image(
                         tex.id(),
                         rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
                         egui::Color32::WHITE,
                     );
+                    self.preview_overlay(&painter, area);
                 }
             } else {
                 ui.centered_and_justified(|ui| {
@@ -1873,5 +1973,42 @@ impl App {
                 });
             }
         });
+    }
+
+    /// Minimal on-video status (top-left): REC dot and FROZEN — so they're
+    /// visible in fullscreen / clean view where the top bar is hidden.
+    fn preview_overlay(&self, painter: &egui::Painter, area: egui::Rect) {
+        let mut y = area.top() + 10.0;
+        let x = area.left() + 12.0;
+        if self.rec_stats.is_some() {
+            let blink = self
+                .rec_started
+                .map(|t| (t.elapsed().as_millis() / 500) % 2 == 0)
+                .unwrap_or(true);
+            if blink {
+                painter.circle_filled(
+                    egui::pos2(x + 4.0, y + 6.0),
+                    5.0,
+                    egui::Color32::from_rgb(0xff, 0x52, 0x52),
+                );
+            }
+            painter.text(
+                egui::pos2(x + 16.0, y),
+                egui::Align2::LEFT_TOP,
+                "REC",
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_rgb(0xff, 0x52, 0x52),
+            );
+            y += 20.0;
+        }
+        if self.frozen {
+            painter.text(
+                egui::pos2(x, y),
+                egui::Align2::LEFT_TOP,
+                "⏸ FROZEN",
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_rgb(0x4f, 0xc3, 0xf7),
+            );
+        }
     }
 }
