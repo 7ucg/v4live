@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 use crate::capture::{Pipeline, StreamConfig};
 use crate::enumerate::{self, DeviceInfo};
@@ -28,7 +29,7 @@ struct Sample {
 }
 
 /// Auto-pick profile: what to optimize the chosen mode for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Profile {
     /// Lowest latency / highest fps — 1080p @ max.
     Competitive,
@@ -58,6 +59,8 @@ impl Profile {
 }
 
 /// User-tweakable view options (the settings window).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct Settings {
     nearest: bool,
     show_graph: bool,
@@ -102,6 +105,90 @@ impl Settings {
     }
 }
 
+fn default_volume() -> f32 {
+    1.0
+}
+
+/// Everything persisted between runs: view settings, the current selection
+/// (by value, so it survives re-enumeration) and the audio input + volume.
+#[derive(Serialize, Deserialize)]
+struct Config {
+    #[serde(default)]
+    settings: Settings,
+    #[serde(default)]
+    audio_input: Option<String>,
+    #[serde(default = "default_volume")]
+    volume: f32,
+    #[serde(default)]
+    dev_path: Option<String>,
+    #[serde(default)]
+    fourcc: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps_num: Option<u32>,
+    #[serde(default)]
+    fps_den: Option<u32>,
+}
+
+fn config_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    let dir = base.join("v4live");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("config.json"))
+}
+
+fn load_config() -> Option<Config> {
+    let s = std::fs::read_to_string(config_path()?).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+/// Map a saved selection (by value) to indices on the current device list.
+/// Defaults to MJPEG + the largest size when nothing matches.
+fn resolve_selection(devices: &[DeviceInfo], cfg: Option<&Config>) -> (usize, usize, usize, usize) {
+    let dev_i = cfg
+        .and_then(|c| c.dev_path.as_ref())
+        .and_then(|p| devices.iter().position(|d| d.path.to_string_lossy() == *p))
+        .unwrap_or(0);
+    let Some(dev) = devices.get(dev_i) else {
+        return (0, 0, 0, 0);
+    };
+    let fmt_i = cfg
+        .and_then(|c| c.fourcc.as_ref())
+        .and_then(|f| dev.formats.iter().position(|x| x.fourcc_str() == *f))
+        .or_else(|| dev.formats.iter().position(|x| &x.fourcc == b"MJPG")) // MJPG default
+        .unwrap_or(0);
+    let Some(fmt) = dev.formats.get(fmt_i) else {
+        return (dev_i, 0, 0, 0);
+    };
+    let size_i = cfg
+        .and_then(|c| Some((c.width?, c.height?)))
+        .and_then(|(w, h)| fmt.sizes.iter().position(|s| s.width == w && s.height == h))
+        .or_else(|| {
+            fmt.sizes
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, s)| s.width * s.height)
+                .map(|(i, _)| i)
+        })
+        .unwrap_or(0);
+    let fps_i = cfg
+        .and_then(|c| Some((c.fps_num?, c.fps_den?)))
+        .and_then(|(n, d)| {
+            fmt.sizes
+                .get(size_i)
+                .and_then(|s| s.intervals.iter().position(|iv| iv.0 == n && iv.1 == d))
+        })
+        .unwrap_or(0);
+    (dev_i, fmt_i, size_i, fps_i)
+}
+
 // Curve colors, shared by graph and legend.
 const COL_CAP: egui::Color32 = egui::Color32::from_rgb(0x4f, 0xc3, 0xf7); // blue
 const COL_DISP: egui::Color32 = egui::Color32::from_rgb(0x81, 0xc7, 0x84); // green
@@ -129,6 +216,7 @@ pub struct App {
     audio_devices: Vec<String>,
     sel_audio: usize,
     audio_error: Option<String>,
+    volume: crate::audio::Volume,
 
     /// Running source-detection job (measures modes on a background thread).
     detecting: Option<JoinHandle<Option<crate::autodetect::Detected>>>,
@@ -148,6 +236,9 @@ pub struct App {
     update_check: Option<JoinHandle<String>>,
     update_status: Option<String>,
 
+    /// Serialized config last written, to persist only on actual change.
+    last_cfg_json: String,
+
     settings: Settings,
     show_settings: bool,
     /// Last fullscreen state we pushed to the viewport, so we only send a
@@ -163,13 +254,27 @@ impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let devices = enumerate::enumerate();
         let audio_devices = crate::audio::input_devices();
-        let sel_audio = crate::audio::preferred_input(&audio_devices).unwrap_or(0);
+        let cfg = load_config();
+
+        // Restore the saved selection (by value); default to MJPEG otherwise.
+        let (sel_dev, sel_fmt, sel_size, sel_fps) = resolve_selection(&devices, cfg.as_ref());
+        // Saved audio input, else auto-pick the card's input.
+        let sel_audio = cfg
+            .as_ref()
+            .and_then(|c| c.audio_input.as_ref())
+            .and_then(|name| audio_devices.iter().position(|n| n == name))
+            .or_else(|| crate::audio::preferred_input(&audio_devices))
+            .unwrap_or(0);
+        let settings = cfg.as_ref().map(|c| c.settings.clone()).unwrap_or_default();
+        let volume = crate::audio::Volume::new(cfg.as_ref().map(|c| c.volume).unwrap_or(1.0));
+
         App {
             devices,
             audio: None,
             sel_audio,
             audio_devices,
             audio_error: None,
+            volume,
             detecting: None,
             detect_status: None,
             errors: VecDeque::new(),
@@ -180,10 +285,11 @@ impl App {
             drop_log_at: Instant::now(),
             update_check: None,
             update_status: None,
-            sel_dev: 0,
-            sel_fmt: 0,
-            sel_size: 0,
-            sel_fps: 0,
+            last_cfg_json: String::new(),
+            sel_dev,
+            sel_fmt,
+            sel_size,
+            sel_fps,
             pipeline: None,
             texture: None,
             tex_dims: (0, 0),
@@ -192,12 +298,43 @@ impl App {
             latency_ms: 0.0,
             display_fps: 0.0,
             last_present: None,
-            settings: Settings::default(),
+            settings,
             show_settings: false,
             applied_fullscreen: false,
             auto_started_path: None,
             history: VecDeque::new(),
             start_time: Instant::now(),
+        }
+    }
+
+    /// Build the current persistable config snapshot.
+    fn current_config(&self) -> Config {
+        let dev = self.devices.get(self.sel_dev);
+        let fmt = dev.and_then(|d| d.formats.get(self.sel_fmt));
+        let size = fmt.and_then(|f| f.sizes.get(self.sel_size));
+        let iv = size.and_then(|s| s.intervals.get(self.sel_fps));
+        Config {
+            settings: self.settings.clone(),
+            audio_input: self.audio_devices.get(self.sel_audio).cloned(),
+            volume: self.volume.get(),
+            dev_path: dev.map(|d| d.path.to_string_lossy().into_owned()),
+            fourcc: fmt.map(|f| f.fourcc_str()),
+            width: size.map(|s| s.width),
+            height: size.map(|s| s.height),
+            fps_num: iv.map(|(n, _)| *n),
+            fps_den: iv.map(|(_, d)| *d),
+        }
+    }
+
+    /// Persist the config, but only when it actually changed.
+    fn save_config_if_changed(&mut self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.current_config()) {
+            if json != self.last_cfg_json {
+                if let Some(p) = config_path() {
+                    let _ = std::fs::write(p, &json);
+                }
+                self.last_cfg_json = json;
+            }
         }
     }
 
@@ -386,7 +523,7 @@ impl App {
             return;
         }
         let name = self.audio_devices.get(self.sel_audio).cloned();
-        match crate::audio::AudioMonitor::start(name.as_deref()) {
+        match crate::audio::AudioMonitor::start(name.as_deref(), &self.volume) {
             Ok(m) => {
                 self.audio = Some(m);
                 self.audio_error = None;
@@ -589,6 +726,8 @@ impl eframe::App for App {
             self.graph_panel(ui);
         }
         self.preview(ui);
+
+        self.save_config_if_changed();
     }
 }
 
@@ -807,6 +946,19 @@ impl App {
                     .clicked()
                 {
                     self.toggle_audio();
+                }
+                // Volume: live gain, applied to the running monitor immediately.
+                let mut vol = self.volume.get();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut vol, 0.0..=1.5)
+                            .show_value(false)
+                            .text("🔊"),
+                    )
+                    .on_hover_text(format!("Volume {:.0}%", vol * 100.0))
+                    .changed()
+                {
+                    self.volume.set(vol);
                 }
                 // Re-open the stream on the new device if it was already running.
                 if audio_changed && self.audio.is_some() {

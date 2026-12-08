@@ -29,7 +29,10 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 - **Audio monitor**: an HDMI card exposes its embedded audio as a *separate*
   USB-audio (ALSA) input. v4live auto-picks the card's own audio input (not the
   generic default) and can start it together with video; capture it and play to
-  your default output with low latency.
+  your default output with low latency, with a live **volume** slider.
+- **Persisted config**: settings, the selected device/format/resolution/FPS
+  (MJPEG by default), the audio input and volume are saved to
+  `$XDG_CONFIG_HOME/v4live/config.json` and restored next launch.
 - Live **end-to-end latency (ms)** and **actual FPS** (capture + display).
 - **Hotplug**: plug/unplug is detected live (1 Hz /dev poll) and the device
   list refreshes itself.

@@ -9,10 +9,28 @@
 //! monitoring, not for mastering.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat};
+
+/// Shared playback gain (linear), read by the output callback each buffer and
+/// written live by the UI slider. Survives monitor restarts.
+#[derive(Clone)]
+pub struct Volume(Arc<AtomicU32>);
+
+impl Volume {
+    pub fn new(v: f32) -> Self {
+        Self(Arc::new(AtomicU32::new(v.to_bits())))
+    }
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+    pub fn set(&self, v: f32) {
+        self.0.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
 
 /// Names of the available audio input devices (for the UI dropdown).
 pub fn input_devices() -> Vec<String> {
@@ -84,8 +102,8 @@ pub struct AudioMonitor {
 
 impl AudioMonitor {
     /// Start monitoring the given input device (by name; `None` = default) to
-    /// the default output.
-    pub fn start(device_name: Option<&str>) -> Result<AudioMonitor, String> {
+    /// the default output, scaled by the shared `volume`.
+    pub fn start(device_name: Option<&str>, volume: &Volume) -> Result<AudioMonitor, String> {
         let host = cpal::default_host();
         let input = match device_name {
             Some(name) => host
@@ -159,8 +177,9 @@ impl AudioMonitor {
             .map_err(|e| e.to_string())?
         };
 
-        // Output: drain the ring; silence on underrun.
+        // Output: drain the ring, scale by gain; silence on underrun.
         let ring_out = ring.clone();
+        let vol = volume.clone();
         let out_stream = {
             let cfg = out_cfg.config();
             macro_rules! build_out {
@@ -168,9 +187,10 @@ impl AudioMonitor {
                     output.build_output_stream(
                         &cfg,
                         move |data: &mut [$t], _: &_| {
+                            let g = vol.get();
                             let mut ring = ring_out.lock().unwrap();
                             for s in data.iter_mut() {
-                                *s = <$t>::from_sample(ring.pop_front().unwrap_or(0.0));
+                                *s = <$t>::from_sample(ring.pop_front().unwrap_or(0.0) * g);
                             }
                         },
                         err_cb,
