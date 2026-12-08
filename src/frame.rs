@@ -15,6 +15,10 @@ pub struct RawFrame {
     pub width: u32,
     pub height: u32,
     pub captured: Instant,
+    /// Monotonic capture sequence; lets a multi-threaded decoder publish only
+    /// strictly-newer frames so an out-of-order slow decode never replaces a
+    /// fresher one.
+    pub seq: u64,
 }
 
 /// Decoded RGBA ready for GPU upload. `captured` is carried through from the
@@ -24,6 +28,7 @@ pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub captured: Instant,
+    pub seq: u64,
 }
 
 /// A one-slot mailbox: `put` replaces the current value (latest wins), takers

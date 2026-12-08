@@ -35,6 +35,7 @@ pub fn decode(raw: RawFrame) -> Result<DecodedFrame, String> {
         width: ow,
         height: oh,
         captured: raw.captured,
+        seq: raw.seq,
     })
 }
 

@@ -26,6 +26,45 @@ struct Sample {
     latency: f32,
 }
 
+/// Auto-pick profile: what to optimize the chosen mode for.
+#[derive(Clone, Copy, PartialEq)]
+enum Profile {
+    /// Lowest latency / highest fps — 1080p @ max.
+    Competitive,
+    /// Sharp and smooth — 1440p @ high fps.
+    Balanced,
+    /// Max detail — 4K @ 60.
+    Quality,
+}
+
+impl Profile {
+    /// Preferred (width, height) targets in order; first one the device offers
+    /// (as MJPEG) wins, then the highest available fps for that size.
+    fn size_targets(self) -> &'static [(u32, u32)] {
+        match self {
+            Profile::Competitive => &[(1920, 1080), (1280, 720)],
+            Profile::Balanced => &[(2560, 1440), (1920, 1080)],
+            Profile::Quality => &[(3840, 2160), (2560, 1440), (1920, 1080)],
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Profile::Competitive => "Competitive",
+            Profile::Balanced => "Balanced",
+            Profile::Quality => "Quality",
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            Profile::Competitive => {
+                "1080p @ max fps (240/120) — lowest latency, smoothest motion for shooters."
+            }
+            Profile::Balanced => "1440p @ 120 — sharp and smooth, good all-round.",
+            Profile::Quality => "4K @ 60 — maximum detail for slower / cinematic content.",
+        }
+    }
+}
+
 /// User-tweakable view options (the settings window).
 struct Settings {
     nearest: bool,
@@ -35,6 +74,9 @@ struct Settings {
     show_cap: bool,
     show_disp: bool,
     show_lat: bool,
+    fullscreen: bool,
+    auto_on_detect: bool,
+    profile: Profile,
 }
 
 impl Default for Settings {
@@ -47,6 +89,9 @@ impl Default for Settings {
             show_cap: true,
             show_disp: true,
             show_lat: true,
+            fullscreen: false,
+            auto_on_detect: false,
+            profile: Profile::Balanced,
         }
     }
 }
@@ -86,6 +131,11 @@ pub struct App {
 
     settings: Settings,
     show_settings: bool,
+    /// Last fullscreen state we pushed to the viewport, so we only send a
+    /// command when it actually changes.
+    applied_fullscreen: bool,
+    /// Device path we last auto-started, so auto-on-detect fires once per plug.
+    auto_started_path: Option<std::path::PathBuf>,
     history: VecDeque<Sample>,
     start_time: Instant,
 }
@@ -109,6 +159,8 @@ impl App {
             last_present: None,
             settings: Settings::default(),
             show_settings: false,
+            applied_fullscreen: false,
+            auto_started_path: None,
             history: VecDeque::new(),
             start_time: Instant::now(),
         }
@@ -121,6 +173,12 @@ impl App {
         if let Some(path) = keep {
             if let Some(i) = self.devices.iter().position(|d| d.path == path) {
                 self.sel_dev = i;
+            }
+        }
+        // Allow auto-start to fire again if the device it started was unplugged.
+        if let Some(p) = &self.auto_started_path {
+            if !self.devices.iter().any(|d| &d.path == p) {
+                self.auto_started_path = None;
             }
         }
         self.clamp_selection();
@@ -185,6 +243,78 @@ impl App {
 
     fn stop(&mut self) {
         self.pipeline = None;
+    }
+
+    /// Pick the best mode for `profile` on the current device, select it, and
+    /// start. Prefers MJPEG (highest res/fps on these cards); falls back to the
+    /// device's first format if MJPEG is absent, and to the largest size if the
+    /// profile's preferred sizes aren't offered.
+    fn apply_profile(&mut self, profile: Profile) {
+        let Some(dev) = self.devices.get(self.sel_dev) else {
+            return;
+        };
+        if dev.formats.is_empty() {
+            return;
+        }
+        let fmt_idx = dev
+            .formats
+            .iter()
+            .position(|f| &f.fourcc == b"MJPG")
+            .unwrap_or(0);
+        let fmt = &dev.formats[fmt_idx];
+        let size_idx = profile
+            .size_targets()
+            .iter()
+            .find_map(|(w, h)| {
+                fmt.sizes
+                    .iter()
+                    .position(|s| s.width == *w && s.height == *h)
+            })
+            .or_else(|| {
+                fmt.sizes
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, s)| s.width * s.height)
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(0);
+        // Pick the highest-fps interval explicitly (don't assume sort order).
+        let fps_idx = fmt.sizes[size_idx]
+            .intervals
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let fa = enumerate::interval_fps(a.0, a.1);
+                let fb = enumerate::interval_fps(b.0, b.1);
+                fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.sel_fmt = fmt_idx;
+        self.sel_size = size_idx;
+        self.sel_fps = fps_idx;
+        self.start();
+    }
+
+    /// Auto-start on source detection: when enabled and nothing is running,
+    /// start the current device once with the chosen profile. Fires once per
+    /// physical device (tracked by path) so a manual stop isn't overridden.
+    fn maybe_auto_start(&mut self) {
+        if !self.settings.auto_on_detect || self.pipeline.is_some() {
+            return;
+        }
+        let Some(dev) = self.devices.get(self.sel_dev) else {
+            return;
+        };
+        if dev.formats.is_empty() {
+            return;
+        }
+        let path = dev.path.clone();
+        if self.auto_started_path.as_ref() == Some(&path) {
+            return;
+        }
+        self.auto_started_path = Some(path);
+        self.apply_profile(self.settings.profile);
     }
 
     /// Pull the newest decoded frame (if any) and upload it to the GPU texture.
@@ -262,6 +392,16 @@ impl eframe::App for App {
             self.refresh_devices();
         }
 
+        // Fullscreen: F11 toggles; only send a viewport command on change.
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.settings.fullscreen = !self.settings.fullscreen;
+        }
+        if self.settings.fullscreen != self.applied_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.settings.fullscreen));
+            self.applied_fullscreen = self.settings.fullscreen;
+        }
+
+        self.maybe_auto_start();
         self.pump_frame(&ctx);
 
         self.settings_window(&ctx);
@@ -403,8 +543,26 @@ impl App {
                 {
                     self.stop();
                 }
+                if ui
+                    .button("⚡ Auto")
+                    .on_hover_text(format!(
+                        "Pick the best mode for the '{}' profile and start",
+                        self.settings.profile.label()
+                    ))
+                    .clicked()
+                {
+                    self.apply_profile(self.settings.profile);
+                }
                 if ui.button("⟳ Refresh").clicked() {
                     self.refresh_devices();
+                }
+                let fs_txt = if self.settings.fullscreen {
+                    "🗗 Window"
+                } else {
+                    "⛶ Fullscreen"
+                };
+                if ui.button(fs_txt).on_hover_text("F11").clicked() {
+                    self.settings.fullscreen = !self.settings.fullscreen;
                 }
                 if ui.button("⚙ Settings").clicked() {
                     self.show_settings = !self.show_settings;
@@ -438,6 +596,37 @@ impl App {
             .resizable(false)
             .show(ctx, |ui| {
                 let s = &mut self.settings;
+                ui.strong("Display");
+                ui.checkbox(&mut s.fullscreen, "Fullscreen (F11)");
+                ui.separator();
+
+                ui.strong("Auto mode");
+                ui.checkbox(
+                    &mut s.auto_on_detect,
+                    "Auto-start best mode when a source is detected",
+                );
+                ui.label("Profile:");
+                ui.radio_value(&mut s.profile, Profile::Competitive, "Competitive");
+                ui.radio_value(&mut s.profile, Profile::Balanced, "Balanced");
+                ui.radio_value(&mut s.profile, Profile::Quality, "Quality");
+                ui.add_space(2.0);
+                ui.weak(s.profile.hint());
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Which mode for what?").show(ui, |ui| {
+                    ui.label(
+                        "• Competitive — 1080p @ 240/120: lowest latency, smoothest motion. \
+                         Best for fast shooters / fighting games (e.g. PS5 120 Hz mode).\n\
+                         • Balanced — 1440p @ 120/144: sharp and still very smooth. \
+                         Good all-round default.\n\
+                         • Quality — 4K (3840) @ 60: maximum detail, higher latency. \
+                         Best for slower / cinematic content and screenshots.\n\n\
+                         MJPEG carries the high res/fps modes. YUYV/NV12 are uncompressed \
+                         (no JPEG artifacts) but limited to lower res/fps over USB. \
+                         Avoid 4096 (DCI) unless you need it — it is the most decode-heavy.",
+                    );
+                });
+                ui.separator();
+
                 ui.strong("Preview");
                 ui.checkbox(&mut s.nearest, "Nearest-neighbor scaling (sharp pixels)");
                 ui.separator();

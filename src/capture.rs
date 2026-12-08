@@ -7,7 +7,7 @@
 //! slot without blocking.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ pub struct Status {
 pub struct Pipeline {
     stop: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
-    decode_thread: Option<JoinHandle<()>>,
+    decode_threads: Vec<JoinHandle<()>>,
     raw_slot: Arc<LatestSlot<RawFrame>>,
     pub decoded_slot: Arc<LatestSlot<DecodedFrame>>,
     pub status: Arc<Mutex<Status>>,
@@ -70,6 +70,9 @@ impl Pipeline {
         let raw_slot = LatestSlot::<RawFrame>::new();
         let decoded_slot = LatestSlot::<DecodedFrame>::new();
         let status = Arc::new(Mutex::new(Status::default()));
+        // Newest sequence published to the decoded slot, so a slower out-of-order
+        // worker result is discarded instead of replacing a fresher frame.
+        let published = Arc::new(AtomicU64::new(0));
 
         let capture_thread = {
             let (stop, raw_slot, status) = (stop.clone(), raw_slot.clone(), status.clone());
@@ -79,23 +82,33 @@ impl Pipeline {
                 .expect("spawn capture thread")
         };
 
-        let decode_thread = {
-            let (stop, raw_slot, decoded_slot, status) = (
+        // One decode worker per core (bounded) — MJPEG frames are independent,
+        // so parallel decode scales throughput for high-res/high-fps streams.
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        let mut decode_threads = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let (stop, raw_slot, decoded_slot, status, published) = (
                 stop.clone(),
                 raw_slot.clone(),
                 decoded_slot.clone(),
                 status.clone(),
+                published.clone(),
             );
-            std::thread::Builder::new()
-                .name("decode".into())
-                .spawn(move || decode_loop(stop, raw_slot, decoded_slot, status))
-                .expect("spawn decode thread")
-        };
+            decode_threads.push(
+                std::thread::Builder::new()
+                    .name(format!("decode{i}"))
+                    .spawn(move || decode_worker(stop, raw_slot, decoded_slot, status, published))
+                    .expect("spawn decode thread"),
+            );
+        }
 
         Pipeline {
             stop,
             capture_thread: Some(capture_thread),
-            decode_thread: Some(decode_thread),
+            decode_threads,
             raw_slot,
             decoded_slot,
             status,
@@ -112,7 +125,7 @@ impl Drop for Pipeline {
         if let Some(t) = self.capture_thread.take() {
             let _ = t.join();
         }
-        if let Some(t) = self.decode_thread.take() {
+        for t in self.decode_threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -176,18 +189,21 @@ fn capture_loop(
     let width = actual_fmt.width;
     let height = actual_fmt.height;
     let mut last = Instant::now();
+    let mut seq: u64 = 0;
 
     while !stop.load(Ordering::SeqCst) {
         match CaptureStream::next(&mut stream) {
             Ok((data, meta)) => {
                 let now = Instant::now();
                 let used = (meta.bytesused as usize).min(data.len());
+                seq += 1;
                 let frame = RawFrame {
                     data: data[..used].to_vec(),
                     fourcc,
                     width,
                     height,
                     captured: now,
+                    seq,
                 };
                 raw_slot.put(frame); // latest-frame-wins
 
@@ -214,11 +230,12 @@ fn capture_loop(
     // Stream's Drop stops streaming and unmaps buffers.
 }
 
-fn decode_loop(
+fn decode_worker(
     stop: Arc<AtomicBool>,
     raw_slot: Arc<LatestSlot<RawFrame>>,
     decoded_slot: Arc<LatestSlot<DecodedFrame>>,
     status: Arc<Mutex<Status>>,
+    published: Arc<AtomicU64>,
 ) {
     while !stop.load(Ordering::SeqCst) {
         let Some(raw) = raw_slot.take_blocking(Duration::from_millis(200)) else {
@@ -226,8 +243,17 @@ fn decode_loop(
         };
         match decode::decode(raw) {
             Ok(frame) => {
-                decoded_slot.put(frame);
-                status.lock().unwrap().decoded_frames += 1;
+                // Publish only if this is the newest frame decoded so far,
+                // so a slower worker's older frame never overwrites a fresher
+                // one. fetch_max returns the previous value.
+                let prev = published.fetch_max(frame.seq, Ordering::SeqCst);
+                if frame.seq > prev {
+                    decoded_slot.put(frame);
+                    status.lock().unwrap().decoded_frames += 1;
+                } else {
+                    // Decoded correctly but already stale — count as dropped.
+                    status.lock().unwrap().dropped_frames += 1;
+                }
             }
             Err(_) => {
                 // A single bad frame is not fatal: count it and keep the last
