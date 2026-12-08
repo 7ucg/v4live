@@ -49,6 +49,11 @@ pub struct Status {
     pub error: Option<String>,
     /// Frames per second actually dequeued from the device (EWMA).
     pub capture_fps: f32,
+    /// EWMA size of one captured frame, in KiB (MJPEG frames vary with content).
+    pub frame_kb: f32,
+    /// EWMA capture bitrate in megabits/s — compare against the USB link speed
+    /// (e.g. 5000 for USB3) to tell a bandwidth limit from an encoder limit.
+    pub bitrate_mbps: f32,
     pub captured_frames: u64,
     pub decoded_frames: u64,
     /// Frames the decoder could not decode (e.g. a truncated MJPEG from a
@@ -212,12 +217,24 @@ fn capture_loop(
                 last = now;
                 let mut s = status.lock().unwrap();
                 s.captured_frames += 1;
+                let kb = used as f32 / 1024.0;
+                s.frame_kb = if s.frame_kb == 0.0 {
+                    kb
+                } else {
+                    s.frame_kb * 0.9 + kb * 0.1
+                };
                 if dt > 0.0 {
                     let inst = 1.0 / dt;
                     s.capture_fps = if s.capture_fps == 0.0 {
                         inst
                     } else {
                         s.capture_fps * 0.9 + inst * 0.1
+                    };
+                    let mbps = used as f32 * 8.0 / dt / 1_000_000.0;
+                    s.bitrate_mbps = if s.bitrate_mbps == 0.0 {
+                        mbps
+                    } else {
+                        s.bitrate_mbps * 0.9 + mbps * 0.1
                     };
                 }
             }

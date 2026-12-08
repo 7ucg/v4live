@@ -761,16 +761,19 @@ impl App {
                 }
                 ui.separator();
                 if running {
-                    let cap_fps = self
+                    let (cap_fps, mbps, frame_kb) = self
                         .pipeline
                         .as_ref()
-                        .map(|p| p.status.lock().unwrap().capture_fps)
-                        .unwrap_or(0.0);
+                        .map(|p| {
+                            let s = p.status.lock().unwrap();
+                            (s.capture_fps, s.bitrate_mbps, s.frame_kb)
+                        })
+                        .unwrap_or((0.0, 0.0, 0.0));
                     ui.colored_label(
                         egui::Color32::LIGHT_GREEN,
                         format!(
-                            "⏱ latency {:.1} ms   •   capture {:.1} fps   •   display {:.1} fps",
-                            self.latency_ms, cap_fps, self.display_fps
+                            "⏱ latency {:.1} ms   •   capture {:.1} fps   •   display {:.1} fps   •   {:.0} Mbps ({:.0} KB/frame)",
+                            self.latency_ms, cap_fps, self.display_fps, mbps, frame_kb
                         ),
                     );
                 } else if self.detecting.is_some() {
@@ -1010,6 +1013,12 @@ impl App {
                                 ui.end_row();
                                 ui.label("Dropped");
                                 ui.label(s.dropped_frames.to_string());
+                                ui.end_row();
+                                ui.label("Bitrate");
+                                ui.label(format!("{:.0} Mbps", s.bitrate_mbps));
+                                ui.end_row();
+                                ui.label("Frame size");
+                                ui.label(format!("{:.0} KB", s.frame_kb));
                                 ui.end_row();
                             });
                         if s.dropped_frames > 0 {
