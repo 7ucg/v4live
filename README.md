@@ -38,6 +38,23 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 | `src/hotplug.rs`  | Polling hotplug watcher                                      |
 | `src/ui.rs`       | egui app: dropdowns, preview, stats                         |
 
+## Install
+
+One script for Ubuntu/Debian, Fedora, Arch and openSUSE — installs the
+dependencies, builds the release binary, and adds a desktop launcher:
+
+```bash
+./install.sh
+```
+
+It installs into `~/.local` (binary at `~/.local/bin/v4live`, launcher in your
+app menu) and adds you to the `video` group if needed — log out and back in for
+that to apply. Flags: `--no-deps` to skip the package step, `--uninstall` to
+remove. For a system-wide install: `PREFIX=/usr/local ./install.sh`.
+
+The manual per-distro steps below are an alternative if you'd rather not run the
+script.
+
 ## Fedora setup
 
 ```bash
