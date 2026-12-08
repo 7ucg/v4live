@@ -22,6 +22,30 @@ pub fn input_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Index into `input_devices()` of the capture card's own audio input, if we
+/// can spot it by name — an HDMI card's embedded audio shows up as a USB-audio
+/// device. Falls back to None (caller keeps the default) when nothing matches.
+pub fn preferred_input(devices: &[String]) -> Option<usize> {
+    // Common names for these cards' audio input, most specific first. We avoid
+    // matching bare "usb"/"audio" so we don't grab an unrelated USB mic.
+    const HINTS: [&str; 5] = [
+        "guermok",
+        "macrosilicon",
+        "video_1",
+        "usb video",
+        "usb audio",
+    ];
+    for hint in HINTS {
+        if let Some(i) = devices
+            .iter()
+            .position(|n| n.to_ascii_lowercase().contains(hint))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn err_cb(e: cpal::StreamError) {
     log::error!("audio stream: {e}");
 }

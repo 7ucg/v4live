@@ -21,12 +21,15 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
   slot between every stage — old frames are dropped, never queued.
 - Separate threads: capture, a **multi-threaded decode pool** (one worker per
   core, capped) with newest-wins ordering, and the GUI. GPU texture upload via wgpu.
-- **Auto mode**: one-click best-mode pick per profile (Competitive 1080p@max /
-  Balanced 1440p@max / Quality 4K60), optionally auto-starting on source
-  detection. Fullscreen toggle (F11).
+- **Auto-detect source**: UVC cards don't expose the incoming HDMI timing, so
+  ⚡ Auto *measures* — it briefly runs candidate MJPEG modes and reads the real
+  capture rate, finds the source refresh, then picks the largest resolution that
+  sustains it (profile caps resolution: Competitive ≤1080p for lowest latency).
+  Optional auto-detect-and-start when a device appears. Fullscreen toggle (F11).
 - **Audio monitor**: an HDMI card exposes its embedded audio as a *separate*
-  USB-audio (ALSA) input — v4live can capture that input and play it to your
-  default output with low latency (pick the input + toggle it in the top bar).
+  USB-audio (ALSA) input. v4live auto-picks the card's own audio input (not the
+  generic default) and can start it together with video; capture it and play to
+  your default output with low latency.
 - Live **end-to-end latency (ms)** and **actual FPS** (capture + display).
 - **Hotplug**: plug/unplug is detected live (1 Hz /dev poll) and the device
   list refreshes itself.
@@ -48,6 +51,7 @@ Native Rust, egui/wgpu GUI, pure-ioctl V4L2 — no libv4l, no ffmpeg.
 | `src/frame.rs`    | Frame types + `LatestSlot` (single-slot, latest-wins)       |
 | `src/hotplug.rs`  | Polling hotplug watcher                                      |
 | `src/audio.rs`    | Optional audio monitor (cpal: capture input → play output)  |
+| `src/autodetect.rs`| Source auto-detect by measuring real capture rate per mode |
 | `src/ui.rs`       | egui app: dropdowns, preview, stats                         |
 
 ## Install

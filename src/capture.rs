@@ -20,9 +20,10 @@ use v4l::{Device, Format, FourCC};
 use crate::decode;
 use crate::frame::{DecodedFrame, LatestSlot, RawFrame};
 
-/// Minimal MMAP buffer depth. Low depth = low latency; 4 is the smallest count
-/// that is reliable across UVC drivers (some stall at 2).
-const BUFFER_COUNT: u32 = 4;
+/// Minimal MMAP buffer depth. Low depth = low latency; 3 is a good floor that
+/// stays reliable across UVC drivers (some stall at 2) while holding one fewer
+/// frame of latency than 4.
+const BUFFER_COUNT: u32 = 3;
 
 #[derive(Clone)]
 pub struct StreamConfig {
