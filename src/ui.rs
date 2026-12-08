@@ -262,6 +262,9 @@ impl App {
             .position(|f| &f.fourcc == b"MJPG")
             .unwrap_or(0);
         let fmt = &dev.formats[fmt_idx];
+        if fmt.sizes.is_empty() {
+            return;
+        }
         let size_idx = profile
             .size_targets()
             .iter()
